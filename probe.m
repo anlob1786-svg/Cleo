@@ -1,20 +1,29 @@
-// cleo-probe: harmless test dylib for GTA SA iOS "Newthings" 1.0.10 (arm64)
-// Writes Documents/cleo_probe.log. Changes nothing in the game.
+// cleo-probe v2: tests whether code patching works (SideStore + StikDebug JIT)
+// Writes Documents/cleo_probe2.log. Writes only identical bytes back; no gameplay change.
 #import <Foundation/Foundation.h>
-#import <objc/runtime.h>
 #import <mach-o/dyld.h>
 #import <mach/mach.h>
+#include <sys/mman.h>
+#include <libkern/OSCacheControl.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <unistd.h>
 
-#define IMG_BASE     0x100000000ULL
-#define TABLE_VA     0x10049ab08ULL   // opcode group handler table (27 x 16 bytes)
-#define TABLE_N      27
-#define EXPECT_G1000 0x10010472cULL   // entry [10] (opcodes 1000-1099)
-#define EXPECT_G900  0x1000fd868ULL   // entry [9]  (opcodes 900-999)
+extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+#define CS_OPS_STATUS 0
+#define CS_DEBUGGED   0x10000000
+
+// dispatcher instruction: cmp w1, #2699  (0x712a2c3f), file VA found by static analysis
+#define CMP_VA        0x1000dcd98ULL
+#define CMP_EXPECT    0x712a2c3fu
+// opcode table (known-good from probe v1)
+#define TABLE_VA      0x10049ab08ULL
+#define EXPECT_G1000  0x10010472cULL
 
 static FILE *g_log;
 static intptr_t g_slide;
+static int g_try;
+static BOOL g_done;
 
 static void LOG(const char *fmt, ...) {
     if (!g_log) return;
@@ -23,68 +32,75 @@ static void LOG(const char *fmt, ...) {
     va_end(ap); fflush(g_log);
 }
 
-static void check_table(void) {
-    uint64_t *tbl = (uint64_t *)(TABLE_VA + g_slide);
-    LOG("table runtime addr = %p", (void *)tbl);
-    for (int i = 0; i < TABLE_N; i++) {
-        uint64_t v = tbl[i * 2];
-        LOG("  [%2d] ops %4d-%4d -> %#llx (file-VA %#llx)", i, i*100, i*100+99,
-            (unsigned long long)v, (unsigned long long)(v - g_slide));
-    }
-    BOOL ok10 = (tbl[10*2] - g_slide) == EXPECT_G1000;
-    BOOL ok9  = (tbl[9*2]  - g_slide) == EXPECT_G900;
-    LOG("VERSION CHECK: group1000=%s group900=%s", ok10 ? "OK" : "MISMATCH", ok9 ? "OK" : "MISMATCH");
-    if (!ok10 || !ok9) { LOG("-> this is NOT the binary the addresses were found in. Stop."); return; }
+static unsigned int cs_flags(void) {
+    unsigned int f = 0;
+    csops(getpid(), CS_OPS_STATUS, &f, sizeof(f));
+    return f;
+}
 
-    // Can we make the table writable? (write the same value back, no real change)
-    vm_size_t ps = vm_page_size;
-    uintptr_t start = ((uintptr_t)tbl) & ~(ps - 1);
-    uintptr_t end   = (((uintptr_t)tbl) + TABLE_N * 16 + ps - 1) & ~(ps - 1);
-    kern_return_t kr = vm_protect(mach_task_self(), start, end - start, FALSE,
+static void test_text_patch(void) {
+    uint32_t *p = (uint32_t *)(CMP_VA + g_slide);
+    LOG("cmp insn @%p = %#x (expect %#x) -> %s", (void *)p, *p, CMP_EXPECT, *p == CMP_EXPECT ? "MATCH" : "MISMATCH");
+    if (*p != CMP_EXPECT) { LOG("-> binary differs, stop text test"); return; }
+
+    uintptr_t page = ((uintptr_t)p) & ~(uintptr_t)(vm_page_size - 1);
+    kern_return_t kr = vm_protect(mach_task_self(), page, vm_page_size, FALSE,
                                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    LOG("vm_protect RW|COPY -> kr=%d (%s)", kr, kr == KERN_SUCCESS ? "OK" : mach_error_string(kr));
-    if (kr == KERN_SUCCESS) {
-        uint64_t old = tbl[10*2];
-        tbl[10*2] = old;                       // same value, harmless
-        LOG("write-back test: %s", tbl[10*2] == old ? "OK" : "FAILED");
-        kr = vm_protect(mach_task_self(), start, end - start, FALSE, VM_PROT_READ);
-        LOG("restore R -> kr=%d", kr);
+    LOG("vm_protect text RW|COPY -> kr=%d (%s)", kr, kr == KERN_SUCCESS ? "OK" : mach_error_string(kr));
+    if (kr != KERN_SUCCESS) return;
+
+    uint32_t old = *p;
+    *p = old;                                  // identical bytes
+    LOG("text write-back: %s", *p == old ? "OK" : "FAILED");
+
+    kr = vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+    LOG("vm_protect text restore R|X -> kr=%d (%s)", kr, kr == KERN_SUCCESS ? "OK" : mach_error_string(kr));
+    sys_icache_invalidate((void *)page, vm_page_size);
+    LOG("icache invalidated (if the game is still running after this line, text patching works)");
+}
+
+static void test_exec_memory(void) {
+    void *m = mmap(NULL, vm_page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (m == MAP_FAILED) { LOG("mmap failed"); return; }
+    ((uint32_t *)m)[0] = 0xd65f03c0;           // ret
+    int r = mprotect(m, vm_page_size, PROT_READ | PROT_EXEC);
+    LOG("mmap+mprotect R|X -> %d", r);
+    if (r == 0) {
+        sys_icache_invalidate(m, 4);
+        ((void (*)(void))m)();
+        LOG("called trampoline page: OK (executable memory works)");
     }
 }
 
-// ---- per-frame tick test: swizzle -[EAGLContext presentRenderbuffer:] ----
-static IMP g_orig_present;
-static unsigned long g_frames;
-static BOOL my_present(id self, SEL _cmd, NSUInteger target) {
-    g_frames++;
-    if (g_frames == 1 || g_frames == 300 || g_frames == 3000)
-        LOG("frame tick #%lu (mainThread=%d)", g_frames, [NSThread isMainThread]);
-    return ((BOOL (*)(id, SEL, NSUInteger))g_orig_present)(self, _cmd, target);
-}
-
-static void install_tick(void) {
-    Class c = objc_getClass("EAGLContext");
-    Method m = c ? class_getInstanceMethod(c, sel_registerName("presentRenderbuffer:")) : NULL;
-    if (!m) { LOG("tick: EAGLContext presentRenderbuffer: NOT FOUND"); return; }
-    g_orig_present = method_setImplementation(m, (IMP)my_present);
-    LOG("tick: swizzle installed");
+static void attempt(void) {
+    unsigned int f = cs_flags();
+    LOG("try %d: cs_flags=%#x CS_DEBUGGED=%d", g_try, f, (f & CS_DEBUGGED) ? 1 : 0);
+    if (f & CS_DEBUGGED) {
+        g_done = YES;
+        test_text_patch();
+        test_exec_memory();
+        LOG("DONE");
+        return;
+    }
+    if (++g_try < 40) {   // retry every 3s for ~2 minutes
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC),
+                       dispatch_get_main_queue(), ^{ attempt(); });
+    } else {
+        LOG("GAVE UP: CS_DEBUGGED never set. Enable JIT in StikDebug for this app, then relaunch.");
+    }
 }
 
 __attribute__((constructor))
 static void probe_init(void) {
     @autoreleasepool {
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-        NSString *path = [docs stringByAppendingPathComponent:@"cleo_probe.log"];
+        NSString *path = [docs stringByAppendingPathComponent:@"cleo_probe2.log"];
         g_log = fopen(path.fileSystemRepresentation, "w");
         g_slide = _dyld_get_image_vmaddr_slide(0);
-        LOG("cleo-probe loaded");
-        LOG("image0 = %s", _dyld_get_image_name(0));
-        LOG("header = %p  slide = %#lx", (void *)_dyld_get_image_header(0), (long)g_slide);
-        LOG("Documents = %s", docs.UTF8String);
-        BOOL isDir = NO;
-        NSString *cleo = [docs stringByAppendingPathComponent:@"CLEO"];
-        LOG("Documents/CLEO exists=%d isDir=%d", [[NSFileManager defaultManager] fileExistsAtPath:cleo isDirectory:&isDir], isDir);
-        check_table();
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ install_tick(); });
+        LOG("cleo-probe v2 loaded, slide=%#lx", (long)g_slide);
+        uint64_t *tbl = (uint64_t *)(TABLE_VA + g_slide);
+        LOG("version check group1000: %s", (tbl[20] - g_slide) == EXPECT_G1000 ? "OK" : "MISMATCH");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC),
+                       dispatch_get_main_queue(), ^{ attempt(); });
     }
 }
