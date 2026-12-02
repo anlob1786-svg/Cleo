@@ -1,0 +1,20 @@
+name: build-dylib
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile arm64 iOS dylib
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=13.0 \
+            -fobjc-arc -dynamiclib -framework Foundation \
+            -install_name @rpath/cleoprobe.dylib \
+            -o cleoprobe.dylib probe.m
+          file cleoprobe.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cleoprobe-dylib
+          path: cleoprobe.dylib
