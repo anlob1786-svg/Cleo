@@ -1,9 +1,15 @@
-// cleo-loader v0.2 for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
+// cleo-loader v0.4b for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
 // Runs every .csa/.cs in Documents/CLEO/ as a game script. Log: Documents/cleo_probe.log
-// Custom opcodes (only for scripts loaded from Documents/CLEO, other scripts are untouched):
-//   2698 (0x0A8A)  WRITE_MEMORY  offset, size(1/2/4), value, vp     (like CLEO 0A8C)
-//   2699 (0x0A8B)  READ_MEMORY   offset, size(1/2/4), vp -> var      (like CLEO 0A8D)
-//   'offset' is relative to the game image base (file VA - 0x100000000). Writes to executable pages are refused.
+//
+// How standard CLEO opcodes (0x0A8C and above) are supported:
+//   The game's script runner only dispatches opcodes 0..2699 through a table we can hook.
+//   We hook all 27 group handlers. After every opcode a CLEO script executes, the game has
+//   already skipped that opcode's operands, so the instruction pointer sits exactly on the
+//   next opcode. If that is a CLEO opcode (>= 2700) we rewrite its 2 bytes in OUR OWN script
+//   buffer to 2699 and remember the original id; when the game dispatches it, our hook runs
+//   the CLEO opcode natively. Unsupported CLEO opcodes terminate that script (logged).
+// Memory opcode addresses are OFFSETS from the game image base (file VA - 0x100000000).
+// Legacy numbering from v0.2 still works: 2698 = write memory, 2699 = read memory.
 #import <Foundation/Foundation.h>
 #import <mach-o/dyld.h>
 #import <mach/mach.h>
@@ -17,20 +23,23 @@
 #define TABLE_N           27
 #define EXPECT_G1000      0x10010472cULL
 #define EXPECT_G900       0x1000fd868ULL
+#define EXPECT_G2600      0x1000f4be0ULL
 #define FN_STARTNEWSCRIPT 0x1000dc1a4ULL  // CRunningScript* StartNewScript(uint8_t *ip)
+#define FN_COLLECTPARAMS  0x1000da8f8ULL  // void CollectParameters(CRunningScript*, int n)
+#define FN_GETVARPTR      0x1000daf90ULL  // int32_t* GetPointerToScriptVariable(CRunningScript*) (advances IP)
+#define SCRIPT_PARAMS     0x100727170ULL  // int32_t ScriptParams[]
+#define FN_UPDATECOMPARE  0x100100428ULL  // void UpdateCompareFlag(CRunningScript*, bool)
 #define SCRIPT_SPACE      0x1006c8ff0ULL  // global var area / main script buffer
 #define FREE_LIST_HEAD    0x1006c8fe8ULL
 #define TIMER_MS          0x100741a10ULL  // game time in ms (u32)
+#define PED_POOL          0x100734fd8ULL  // CPool<CPed>* (obj[0]=objects base, obj[8]=flags)
+#define SIZEOF_PED        0x9c8
 #define OFF_BASEIP        0x18            // CRunningScript::m_pBaseIP
 #define OFF_CURIP         0x20            // CRunningScript::m_pCurrentIP
 #define OFF_NAME          0x10            // 8 bytes
 #define VAR_PLAYER_ACTOR  12              // $PLAYER_ACTOR byte offset in ScriptSpace
-#define FN_COLLECTPARAMS  0x1000da8f8ULL  // void CollectParameters(CRunningScript*, int n)
-#define FN_GETVARPTR      0x1000daf90ULL  // int32_t* GetPointerToScriptVariable(CRunningScript*) (advances IP)
-#define SCRIPT_PARAMS     0x100727170ULL  // int32_t ScriptParams[]
-#define EXPECT_G2600      0x1000f4be0ULL
-#define OP_WRITE_MEMORY   2698
-#define OP_READ_MEMORY    2699
+#define OP_TERMINATE      0x004E
+#define PLACEHOLDER_OP    2699            // opcode number we patch CLEO opcodes to (reaches group 26)
 
 static FILE *g_log;
 static intptr_t g_slide;
@@ -45,18 +54,57 @@ static void LOG(const char *fmt, ...) {
 
 typedef void *(*StartNewScript_t)(uint8_t *ip);
 typedef int (*Handler_t)(void *self, int opcode);
-static Handler_t g_orig_group0;
-static Handler_t g_orig_group26;
 typedef void (*Collect_t)(void *script, int n);
 typedef int32_t *(*GetVarPtr_t)(void *script);
+typedef void (*SetCond_t)(void *script, int cond);
+static Handler_t g_orig[TABLE_N];
 
 #define MAX_SCRIPTS 16
-static void   *g_scripts[MAX_SCRIPTS];
-static uint8_t *g_bufs[MAX_SCRIPTS];
+#define MAX_PATCHES 512
+typedef struct { uint32_t pos; uint16_t id; } Patch;
+typedef struct { uint8_t *buf; size_t size; int npatch; Patch p[MAX_PATCHES]; } ScriptInfo;
+static void       *g_scripts[MAX_SCRIPTS];
+static ScriptInfo  g_info[MAX_SCRIPTS];
 static int     g_nscripts;
 static int     g_started;
 static uint32_t g_t0;
-static unsigned long g_calls;
+static void maybe_patch(int idx);
+
+// ---- read-only diagnostics: dump the player ped struct + what its pointers point to ----
+static int readable(uintptr_t p) {
+    uint8_t b; vm_size_t out = 0;
+    return vm_read_overwrite(mach_task_self(), p, 1, (vm_address_t)&b, &out) == KERN_SUCCESS;
+}
+static void hexdump(const char *tag, uintptr_t addr, size_t len) {
+    uint8_t buf[0xa00]; vm_size_t out = 0;
+    if (len > sizeof(buf)) len = sizeof(buf);
+    if (vm_read_overwrite(mach_task_self(), addr, len, (vm_address_t)buf, &out) != KERN_SUCCESS) { LOG("%s: unreadable", tag); return; }
+    for (size_t i = 0; i < len; i += 16) {
+        char line[128]; int n = 0;
+        for (size_t j = 0; j < 16 && i + j < len; j++) n += snprintf(line + n, sizeof(line) - n, "%02x ", buf[i + j]);
+        LOG("%s +%03zx: %s", tag, i, line);
+    }
+}
+static void dump_player(void) {
+    uint64_t pool = *(uint64_t *)VA(PED_POOL);
+    if (!pool || !readable(pool)) { LOG("dump: ped pool unreadable"); return; }
+    uint64_t objs = *(uint64_t *)pool;
+    uint64_t flags = *(uint64_t *)(pool + 8);
+    if (!objs || !flags || !readable(objs) || !readable(flags)) { LOG("dump: pool contents unreadable"); return; }
+    int32_t handle = *(int32_t *)(VA(SCRIPT_SPACE) + VAR_PLAYER_ACTOR);
+    uintptr_t ped = (uintptr_t)(objs + (uint64_t)(handle >> 8) * SIZEOF_PED);
+    LOG("dump: pool=%#llx objs=%#llx flags=%#llx handle=%#x ped=%#lx flagbyte=%02x", (unsigned long long)pool,
+        (unsigned long long)objs, (unsigned long long)flags, handle, (long)ped, *(uint8_t *)(flags + (handle >> 8)));
+    hexdump("PED", ped, SIZEOF_PED);
+    int shown = 0;
+    for (size_t off = 0; off < SIZEOF_PED && shown < 40; off += 8) {
+        uint64_t v = *(uint64_t *)(ped + off);
+        if (v < 0x100000000ULL || v > 0x400000000ULL || !readable(v)) continue;
+        char tag[32]; snprintf(tag, sizeof(tag), "PED+%03zx->%#llx", off, (unsigned long long)v);
+        hexdump(tag, v, 0x60); shown++;
+    }
+    LOG("dump: done (%d pointers followed)", shown);
+}
 
 static void start_scripts(void) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
@@ -87,20 +135,18 @@ static void start_scripts(void) {
         const char *nm = f.stringByDeletingPathExtension.uppercaseString.UTF8String;
         memset(s + OFF_NAME, 0, 8);
         strncpy((char *)(s + OFF_NAME), nm, 7);
-        g_scripts[g_nscripts] = s; g_bufs[g_nscripts] = buf; g_nscripts++;
+        int idx = g_nscripts;
+        g_info[idx].buf = buf; g_info[idx].size = data.length; g_info[idx].npatch = 0;
+        g_scripts[idx] = s; g_nscripts++;
+        maybe_patch(idx);
         LOG("started %s : %lu bytes, script=%p buf=%p first bytes %02x %02x %02x %02x",
             f.UTF8String, (unsigned long)data.length, s, buf, buf[0], buf[1], buf[2], buf[3]);
     }
     LOG("done, %d script(s) started", g_nscripts);
+    dump_player();
 }
 
-
-static int is_ours(void *self) {
-    for (int i = 0; i < g_nscripts; i++) if (g_scripts[i] == self) return 1;
-    return 0;
-}
-
-static int g_oplogs;
+// ---- memory helpers ----
 static int safe_write(uintptr_t addr, const void *data, size_t size) {
     vm_address_t ra = (vm_address_t)addr; vm_size_t rs = 0;
     vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
@@ -115,56 +161,137 @@ static int safe_write(uintptr_t addr, const void *data, size_t size) {
     return 0;
 }
 
-static int cleo_memop(void *self, int opcode) {
+// ---- CLEO opcode implementations ----
+static int g_oplogs;
+static int exec_cleo(void *self, int id) {
     Collect_t Collect = (Collect_t)VA(FN_COLLECTPARAMS);
     GetVarPtr_t GetVar = (GetVarPtr_t)VA(FN_GETVARPTR);
     int32_t *P = (int32_t *)VA(SCRIPT_PARAMS);
     uintptr_t base = (uintptr_t)_dyld_get_image_header(0);
-    if (opcode == OP_READ_MEMORY) {
+    switch (id) {
+    case 0x0A8C: {  // write_memory addr size value vp
+        Collect(self, 4);
+        uintptr_t addr = base + (uint32_t)P[0]; int size = P[1]; uint32_t val = (uint32_t)P[2];
+        int r = (size == 1 || size == 2 || size == 4) ? safe_write(addr, &val, size) : -5;
+        if (g_oplogs++ < 40) LOG("0A8C write_memory off=%#x size=%d val=%#x -> %d", (uint32_t)P[0], size, val, r);
+        return 0; }
+    case 0x0A8D: {  // read_memory addr size vp -> var
         Collect(self, 3);
         uintptr_t addr = base + (uint32_t)P[0]; int size = P[1];
         uint32_t val = 0; vm_size_t out = 0; kern_return_t kr = KERN_INVALID_ARGUMENT;
         if (size == 1 || size == 2 || size == 4) kr = vm_read_overwrite(mach_task_self(), addr, size, (vm_address_t)&val, &out);
-        int32_t *dst = GetVar(self);
-        *dst = (kr == KERN_SUCCESS) ? (int32_t)val : 0;
-        if (g_oplogs++ < 30) LOG("READ_MEMORY off=%#x size=%d -> kr=%d val=%#x", (uint32_t)P[0], size, kr, val);
-    } else {
-        Collect(self, 4);
-        uintptr_t addr = base + (uint32_t)P[0]; int size = P[1]; uint32_t val = (uint32_t)P[2];
-        int r = (size == 1 || size == 2 || size == 4) ? safe_write(addr, &val, size) : -5;
-        if (g_oplogs++ < 30) LOG("WRITE_MEMORY off=%#x size=%d val=%#x -> %d", (uint32_t)P[0], size, val, r);
+        *GetVar(self) = (kr == KERN_SUCCESS) ? (int32_t)val : 0;
+        if (g_oplogs++ < 40) LOG("0A8D read_memory off=%#x size=%d -> kr=%d val=%#x", (uint32_t)P[0], size, kr, val);
+        return 0; }
+    case 0x0A8E: case 0x0A8F: case 0x0A90: case 0x0A91: {  // int: res = a (+,-,*,/) b
+        Collect(self, 2);
+        int32_t a = P[0], b = P[1], r = 0;
+        if (id == 0x0A8E) r = (int32_t)((uint32_t)a + (uint32_t)b);
+        else if (id == 0x0A8F) r = (int32_t)((uint32_t)a - (uint32_t)b);
+        else if (id == 0x0A90) r = (int32_t)((uint32_t)a * (uint32_t)b);
+        else r = b ? a / b : 0;
+        *GetVar(self) = r;
+        if (g_oplogs++ < 40) LOG("CLEO %04X (%d, %d) -> %d", id, a, b, r);
+        return 0; }
+    case 0x0AB0: {  // key_pressed key -> condition (no keyboard on iOS: always false)
+        Collect(self, 1);
+        ((SetCond_t)VA(FN_UPDATECOMPARE))(self, 0);
+        if (g_oplogs++ < 40) LOG("CLEO 0AB0 key_pressed %d -> false", P[0]);
+        return 0; }
+    default: {
+        LOG("UNSUPPORTED CLEO opcode %04X -> terminating this script", id);
+        return g_orig[0](self, OP_TERMINATE); }
     }
-    return 0;
 }
 
-static int hook_group26(void *self, int opcode) {
-    if ((opcode == OP_READ_MEMORY || opcode == OP_WRITE_MEMORY) && is_ours(self)) return cleo_memop(self, opcode);
-    return g_orig_group26(self, opcode);
+// ---- patching CLEO opcodes in our own script buffers ----
+static int script_index(void *self) {
+    for (int i = 0; i < g_nscripts; i++)
+        if (g_scripts[i] == self && *(uint8_t **)((uint8_t *)self + OFF_BASEIP) == g_info[i].buf) return i;
+    return -1;
+}
+static int find_patch(ScriptInfo *si, uint32_t pos) {
+    for (int i = 0; i < si->npatch; i++) if (si->p[i].pos == pos) return i;
+    return -1;
+}
+static int g_patchlogs;
+static void maybe_patch(int idx) {
+    ScriptInfo *si = &g_info[idx];
+    uint8_t *ip = *(uint8_t **)((uint8_t *)g_scripts[idx] + OFF_CURIP);
+    if (ip < si->buf || ip + 2 > si->buf + si->size) return;
+    uint16_t raw = *(uint16_t *)ip;
+    uint16_t id = raw & 0x7fff;
+    if (id < 2700) return;
+    if (si->npatch >= MAX_PATCHES) { *(uint16_t *)ip = (raw & 0x8000) | OP_TERMINATE; return; }
+    si->p[si->npatch].pos = (uint32_t)(ip - si->buf);
+    si->p[si->npatch].id = id;
+    si->npatch++;
+    *(uint16_t *)ip = (raw & 0x8000) | PLACEHOLDER_OP;
+    if (g_patchlogs++ < 40) LOG("patched CLEO opcode %04X at script %d pos %u", id, idx, (unsigned)(ip - si->buf));
 }
 
-static int hook_group0(void *self, int opcode) {
-    g_calls++;
-    if (!g_started) {
+// ---- group hooks ----
+static int group_hook(void *self, int op, int g) {
+    if (g == 0 && !g_started) {
         int32_t player = *(volatile int32_t *)(VA(SCRIPT_SPACE) + VAR_PLAYER_ACTOR);
         uint32_t now = *(volatile uint32_t *)VA(TIMER_MS);
         if (player != 0) {
             if (g_t0 == 0) { g_t0 = now ? now : 1; LOG("player var set (%d) at game time %u, waiting 3s", player, now); }
             else if (now - g_t0 > 3000) { g_started = 1; start_scripts(); }
         }
-    } else if (g_nscripts && (g_calls % 20000) == 0) {
-        uint8_t *ip = *(uint8_t **)((uint8_t *)g_scripts[0] + OFF_CURIP);
-        LOG("script0 ip offset = %ld", (long)(ip - g_bufs[0]));
     }
-    return g_orig_group0(self, opcode);
+    int idx = g_nscripts ? script_index(self) : -1;
+    if (idx < 0) return g_orig[g](self, op);
+
+    if (op == PLACEHOLDER_OP || op == 2698) {
+        uint8_t *ip = *(uint8_t **)((uint8_t *)self + OFF_CURIP);
+        int k = find_patch(&g_info[idx], (uint32_t)(ip - 2 - g_info[idx].buf));
+        int id = (k >= 0) ? g_info[idx].p[k].id : (op == 2698 ? 0x0A8C : 0x0A8D);   // legacy numbering
+        int r = exec_cleo(self, id);
+        maybe_patch(idx);
+        return r;
+    }
+    int r = g_orig[g](self, op);
+    maybe_patch(idx);
+    return r;
 }
+#define HK(N) static int hook_g##N(void *s, int o) { return group_hook(s, o, N); }
+HK(0)
+HK(1)
+HK(2)
+HK(3)
+HK(4)
+HK(5)
+HK(6)
+HK(7)
+HK(8)
+HK(9)
+HK(10)
+HK(11)
+HK(12)
+HK(13)
+HK(14)
+HK(15)
+HK(16)
+HK(17)
+HK(18)
+HK(19)
+HK(20)
+HK(21)
+HK(22)
+HK(23)
+HK(24)
+HK(25)
+HK(26)
+static Handler_t g_hooks[TABLE_N] = { hook_g0, hook_g1, hook_g2, hook_g3, hook_g4, hook_g5, hook_g6, hook_g7, hook_g8, hook_g9, hook_g10, hook_g11, hook_g12, hook_g13, hook_g14, hook_g15, hook_g16, hook_g17, hook_g18, hook_g19, hook_g20, hook_g21, hook_g22, hook_g23, hook_g24, hook_g25, hook_g26 };
 
 static void install(void) {
     uint64_t *tbl = (uint64_t *)VA(TABLE_VA);
     BOOL ok10 = (tbl[10*2] - g_slide) == EXPECT_G1000;
     BOOL ok9  = (tbl[9*2]  - g_slide) == EXPECT_G900;
     BOOL ok26 = (tbl[26*2] - g_slide) == EXPECT_G2600;
-    LOG("VERSION CHECK: group1000=%s group900=%s", ok10 ? "OK" : "MISMATCH", ok9 ? "OK" : "MISMATCH");
-    if (!ok10 || !ok9 || !ok26) { LOG("not the expected binary (ok26=%d) -> nothing patched", ok26); return; }
+    LOG("VERSION CHECK: group1000=%s group900=%s group2600=%s", ok10 ? "OK" : "MISMATCH", ok9 ? "OK" : "MISMATCH", ok26 ? "OK" : "MISMATCH");
+    if (!ok10 || !ok9 || !ok26) { LOG("not the expected binary -> nothing patched"); return; }
 
     vm_size_t ps = vm_page_size;
     uintptr_t start = ((uintptr_t)tbl) & ~(ps - 1);
@@ -172,12 +299,12 @@ static void install(void) {
     kern_return_t kr = vm_protect(mach_task_self(), start, end - start, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     LOG("vm_protect RW -> %d", kr);
     if (kr != KERN_SUCCESS) return;
-    g_orig_group0 = (Handler_t)tbl[0];
-    g_orig_group26 = (Handler_t)tbl[26*2];
-    tbl[0] = (uint64_t)(uintptr_t)hook_group0;
-    tbl[26*2] = (uint64_t)(uintptr_t)hook_group26;
+    for (int i = 0; i < TABLE_N; i++) {
+        g_orig[i] = (Handler_t)tbl[i * 2];
+        tbl[i * 2] = (uint64_t)(uintptr_t)g_hooks[i];
+    }
     vm_protect(mach_task_self(), start, end - start, FALSE, VM_PROT_READ);
-    LOG("group 0 handler hooked: orig=%p new=%p", (void *)g_orig_group0, (void *)hook_group0);
+    LOG("all %d group handlers hooked", TABLE_N);
 }
 
 __attribute__((constructor))
@@ -186,7 +313,7 @@ static void loader_init(void) {
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         g_log = fopen([docs stringByAppendingPathComponent:@"cleo_probe.log"].fileSystemRepresentation, "w");
         g_slide = _dyld_get_image_vmaddr_slide(0);
-        LOG("cleo-loader v0.2 loaded, slide=%#lx", (long)g_slide);
+        LOG("cleo-loader v0.4b loaded, slide=%#lx", (long)g_slide);
         install();
     }
 }
