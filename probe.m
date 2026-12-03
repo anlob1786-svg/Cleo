@@ -1,4 +1,4 @@
-// cleo-loader v0.5 for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
+// cleo-loader v0.5b for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
 // Runs every .csa/.cs in Documents/CLEO/ as a game script. Log: Documents/cleo_probe.log
 //
 // How standard CLEO opcodes (0x0A8C and above) are supported:
@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 // ---- addresses (file VAs of binary gtasa 1.0.10; runtime = VA + ASLR slide) ----
 #define TABLE_VA          0x10049ab08ULL  // opcode group handler table, 27 x 16 bytes
@@ -197,7 +198,7 @@ static int exec_cleo(void *self, int id) {
         float x, y, z, r; memcpy(&x, &P[0], 4); memcpy(&y, &P[1], 4); memcpy(&z, &P[2], 4); memcpy(&r, &P[3], 4);
         int passDeads = P[5];
         uint64_t pool = *(uint64_t *)VA(PED_POOL);
-        int32_t found = -1; int cnt = 0, n = 0;
+        int32_t found = -1; int cnt = 0, n = 0, used = 0; float best = 1e30f;
         if (pool && readable(pool)) {
             uint64_t objs = *(uint64_t *)pool, flags = *(uint64_t *)(pool + 8);
             n = *(int32_t *)(pool + 0x10);
@@ -213,14 +214,16 @@ static int exec_cleo(void *self, int id) {
                 if (!mp || !readable(mp) || !readable(mp + 0x3f)) continue;
                 float *pos = (float *)(mp + 0x30);
                 float dx = pos[0] - x, dy = pos[1] - y, dz = pos[2] - z;
-                if (dx * dx + dy * dy + dz * dz > r * r) continue;
+                float d2 = dx * dx + dy * dy + dz * dz;
+                used++; if (d2 < best) best = d2;
+                if (d2 > r * r) continue;
                 if (!passDeads && *(float *)(ped + 0x6ac) <= 0.0f) continue;   // health
                 cnt++; if (rand() % cnt == 0) found = handle;
             }
         }
         *GetVar(self) = found;
         ((SetCond_t)VA(FN_UPDATECOMPARE))(self, found != -1);
-        if (g_oplogs++ < 40) LOG("CLEO 0AE1 near (%.1f %.1f %.1f) r=%.2f pool=%d -> candidates=%d found=%#x", x, y, z, r, n, cnt, found);
+        if (g_oplogs++ < 40) LOG("CLEO 0AE1 near (%.1f %.1f %.1f) r=%.2f pool=%d others_alive=%d nearest=%.1f -> candidates=%d found=%#x", x, y, z, r, n, used, used ? sqrtf(best) : -1.0f, cnt, found);
         return 0; }
     case 0x0AB0: {  // key_pressed key -> condition (no keyboard on iOS: always false)
         Collect(self, 1);
@@ -342,7 +345,7 @@ static void loader_init(void) {
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         g_log = fopen([docs stringByAppendingPathComponent:@"cleo_probe.log"].fileSystemRepresentation, "w");
         g_slide = _dyld_get_image_vmaddr_slide(0);
-        LOG("cleo-loader v0.5 loaded, slide=%#lx", (long)g_slide);
+        LOG("cleo-loader v0.5b loaded, slide=%#lx", (long)g_slide);
         install();
     }
 }
