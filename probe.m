@@ -1,4 +1,4 @@
-// cleo-loader v0.8 (+Lua) for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
+// cleo-loader v0.10 (+Lua, teleport, waypoint finder) for // cleo-loader v0.10 (+Lua, teleport, waypoint finder) for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
 // Runs every .csa/.cs in Documents/CLEO/ as a game script. Log: Documents/cleo_probe.log
 //
 // How standard CLEO opcodes (0x0A8C and above) are supported:
@@ -114,6 +114,8 @@ __attribute__((unused)) static void dump_player(void) {
 }
 
 static void cl_lua_add_script(const char *path, const char *name);
+static void make_tp_script(StartNewScript_t St);
+static char g_cleo_dir[1024];
 static void start_scripts(void) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *dir = [docs stringByAppendingPathComponent:@"CLEO"];
@@ -125,6 +127,8 @@ static void start_scripts(void) {
     uint32_t *startFn = (uint32_t *)VA(FN_STARTNEWSCRIPT);
     if (*startFn != 0xaa0003e8) { LOG("StartNewScript prologue mismatch (%08x) -> abort", *startFn); return; }
     StartNewScript_t StartNewScript = (StartNewScript_t)startFn;
+    strlcpy(g_cleo_dir, dir.fileSystemRepresentation, sizeof(g_cleo_dir));
+    make_tp_script(StartNewScript);
 
     for (NSString *f in files) {
         NSString *ext = f.pathExtension.lowercaseString;
@@ -279,6 +283,7 @@ static void maybe_patch(int idx) {
 // Each .lua file runs as a coroutine on the game's script thread. Scripts MUST call wait(ms) in loops.
 // API:  log(x)  wait(ms)  time()  player()  ped_pos(h)->x,y,z  ped_health(h)  set_ped_health(h,hp)
 //       peds_near(x,y,z,r[,include_dead]) -> {handles}   mem_read(off[,size])   mem_write(off,size,value)
+//       teleport(x,y,z)  file_read(name)  file_write(name,text)  file_append(name,text)  (files live in Documents/CLEO)
 //       (mem offsets are relative to the game image base, like the CLEO opcodes 0A8C/0A8D)
 #define MAX_LUA 16
 typedef struct { lua_State *co; int ref; uint32_t wake; int dead; char name[48]; } LuaThread;
@@ -356,6 +361,106 @@ static int l_mem_write(lua_State *L) {
     int r = (size == 1 || size == 2 || size == 4) ? safe_write((uintptr_t)_dyld_get_image_header(0) + off, &val, size) : -5;
     lua_pushboolean(L, r == 0); return 1;
 }
+
+// ---- teleport support: run a vanilla opcode from native code through a hidden helper script ----
+static void *g_tp_script; static uint8_t *g_tp_buf;
+static void make_tp_script(StartNewScript_t St) {
+    if (*(void **)VA(FREE_LIST_HEAD) == NULL) { LOG("tp helper: no free script slot"); return; }
+    static const uint8_t code[] = { 0x00,0x00, 0x01,0x00,0x05,0xff,0x7f, 0x02,0x00,0x01,0xfe,0xff,0xff,0xff };  // NOP; loop: WAIT 32767; GOTO -2
+    uint8_t *buf = (uint8_t *)calloc(1, 160);
+    memcpy(buf, code, sizeof(code));
+    uint8_t *s = (uint8_t *)St(buf);
+    if (!s) { free(buf); LOG("tp helper: StartNewScript failed"); return; }
+    *(uint8_t **)(s + OFF_BASEIP) = buf; *(uint8_t **)(s + OFF_CURIP) = buf;
+    memset(s + OFF_NAME, 0, 8); strncpy((char *)(s + OFF_NAME), "TELEPRT", 7);
+    g_tp_script = s; g_tp_buf = buf;
+    LOG("tp helper script ready: %p", (void *)s);
+}
+// operands: optional player-actor variable, then nf float literals
+static int run_opcode(int op, int with_actor, const float *f, int nf) {
+    if (!g_tp_script) return -1;
+    uint8_t *p = g_tp_buf + 32; int n = 0;
+    if (with_actor) { p[n++] = 2; p[n++] = VAR_PLAYER_ACTOR; p[n++] = 0; }
+    for (int i = 0; i < nf; i++) { p[n++] = 6; memcpy(p + n, &f[i], 4); n += 4; }
+    uint8_t *s = (uint8_t *)g_tp_script;
+    uint8_t *saved = *(uint8_t **)(s + OFF_CURIP);
+    *(uint8_t **)(s + OFF_CURIP) = p;
+    int r = g_orig[op / 100](g_tp_script, op);
+    *(uint8_t **)(s + OFF_CURIP) = saved;
+    return r;
+}
+static int l_teleport(lua_State *L) {
+    float x = (float)luaL_checknumber(L, 1), y = (float)luaL_checknumber(L, 2), z = (float)luaL_checknumber(L, 3);
+    float xyz[3] = { x, y, z }, xy[2] = { x, y };
+    if (!g_tp_script) { lua_pushboolean(L, 0); return 1; }
+    run_opcode(0x03CB, 0, xyz, 3);   // load_scene x y z   (stream the destination in first)
+    run_opcode(0x04E4, 0, xy, 2);    // request collision at x y
+    run_opcode(0x00A1, 1, xyz, 3);   // set_char_coordinates player x y z
+    LOG("[teleport] -> %.1f %.1f %.1f", x, y, z);
+    lua_pushboolean(L, 1); return 1;
+}
+// text files, restricted to Documents/CLEO/
+static int safe_fname(const char *n) { return n && *n && !strchr(n, '/') && !strstr(n, ".."); }
+static int l_file_read(lua_State *L) {
+    const char *n = luaL_checkstring(L, 1); char path[1300]; static char data[65536];
+    if (!safe_fname(n) || !g_cleo_dir[0]) { lua_pushnil(L); return 1; }
+    snprintf(path, sizeof(path), "%s/%s", g_cleo_dir, n);
+    FILE *f = fopen(path, "rb"); if (!f) { lua_pushnil(L); return 1; }
+    size_t k = fread(data, 1, sizeof(data), f); fclose(f);
+    lua_pushlstring(L, data, k); return 1;
+}
+static int file_put(lua_State *L, const char *mode) {
+    const char *n = luaL_checkstring(L, 1); size_t len; const char *txt = luaL_checklstring(L, 2, &len); char path[1300];
+    if (!safe_fname(n) || !g_cleo_dir[0]) { lua_pushboolean(L, 0); return 1; }
+    snprintf(path, sizeof(path), "%s/%s", g_cleo_dir, n);
+    FILE *f = fopen(path, mode); if (!f) { lua_pushboolean(L, 0); return 1; }
+    fwrite(txt, 1, len, f); fclose(f); lua_pushboolean(L, 1); return 1;
+}
+static int l_file_write(lua_State *L)  { return file_put(L, "wb"); }
+static int l_file_append(lua_State *L) { return file_put(L, "ab"); }
+
+// ---- research tool: snapshot the game's global data and diff it (to locate the map waypoint) ----
+#define SNAP_BASE 0x1004b8000ULL
+#define SNAP_SIZE 0x4ec000
+static uint32_t *g_snap[5];
+static int l_snap(lua_State *L) {
+    int i = (int)luaL_checkinteger(L, 1);
+    if (i < 1 || i > 4) return 0;
+    if (!g_snap[i]) g_snap[i] = (uint32_t *)malloc(SNAP_SIZE);
+    if (!g_snap[i]) { LOG("snap %d: out of memory", i); return 0; }
+    uintptr_t base = VA(SNAP_BASE);
+    for (size_t off = 0; off < SNAP_SIZE; off += 0x10000) {
+        vm_size_t out = 0, n = (SNAP_SIZE - off) < 0x10000 ? (SNAP_SIZE - off) : 0x10000;
+        if (vm_read_overwrite(mach_task_self(), base + off, n, (vm_address_t)((uint8_t *)g_snap[i] + off), &out) != KERN_SUCCESS)
+            memset((uint8_t *)g_snap[i] + off, 0, n);
+    }
+    LOG("snapshot %d taken (%d KB)", i, SNAP_SIZE / 1024);
+    return 0;
+}
+static int coordish(uint32_t v) {
+    float f; memcpy(&f, &v, 4);
+    return f == f && f > -3500.0f && f < 3500.0f && fabsf(f) >= 1.0f && (v & 0x7f800000) != 0;
+}
+// words stable between snapshots b and c, different from a and from d, that look like world coordinates
+static int l_report(lua_State *L) {
+    int a = (int)luaL_checkinteger(L, 1), b = (int)luaL_checkinteger(L, 2), c = (int)luaL_checkinteger(L, 3), d = (int)luaL_checkinteger(L, 4);
+    if (!g_snap[a] || !g_snap[b] || !g_snap[c] || !g_snap[d]) { LOG("report: missing snapshot"); return 0; }
+    uint32_t *A = g_snap[a], *B = g_snap[b], *C = g_snap[c], *D = g_snap[d];
+    size_t n = SNAP_SIZE / 4; int shown = 0, singles = 0;
+    #define CAND(j) (B[j] == C[j] && A[j] != B[j] && D[j] != B[j] && coordish(B[j]))
+    for (size_t j = 0; j + 1 < n; j++) {
+        if (!CAND(j)) continue;
+        if (CAND(j + 1) && shown < 80) {
+            float f[4]; memcpy(&f[0], &A[j], 4); memcpy(&f[1], &A[j+1], 4); memcpy(&f[2], &B[j], 4); memcpy(&f[3], &B[j+1], 4);
+            float g0, g1; memcpy(&g0, &D[j], 4); memcpy(&g1, &D[j+1], 4);
+            LOG("PAIR off=%#llx  before=(%g,%g) with=(%g,%g) after=(%g,%g)  third=%s",
+                (unsigned long long)(SNAP_BASE + j * 4 - 0x100000000ULL), f[0], f[1], f[2], f[3], g0, g1, (j + 2 < n && CAND(j + 2)) ? "yes" : "no");
+            shown++;
+        } else singles++;
+    }
+    LOG("report done: %d pairs shown, %d other single candidates", shown, singles);
+    return 0;
+}
 static void cl_lua_ensure(void) {
     if (g_L) return;
     g_L = luaL_newstate();
@@ -370,6 +475,9 @@ static void cl_lua_ensure(void) {
     lua_register(g_L, "ped_pos", l_ped_pos);   lua_register(g_L, "ped_health", l_ped_health);
     lua_register(g_L, "set_ped_health", l_set_ped_health); lua_register(g_L, "peds_near", l_peds_near);
     lua_register(g_L, "mem_read", l_mem_read); lua_register(g_L, "mem_write", l_mem_write);
+    lua_register(g_L, "teleport", l_teleport);
+    lua_register(g_L, "snap", l_snap); lua_register(g_L, "report", l_report);
+    lua_register(g_L, "file_read", l_file_read); lua_register(g_L, "file_write", l_file_write); lua_register(g_L, "file_append", l_file_append);
     LOG("lua state ready (%s)", LUA_RELEASE);
 }
 static void cl_lua_add_script(const char *path, const char *name) {
@@ -609,7 +717,7 @@ static void loader_init(void) {
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         g_log = fopen([docs stringByAppendingPathComponent:@"cleo_probe.log"].fileSystemRepresentation, "w");
         g_slide = _dyld_get_image_vmaddr_slide(0);
-        LOG("cleo-loader v0.8 loaded, slide=%#lx", (long)g_slide);
+        LOG("cleo-loader v0.10 loaded, slide=%#lx", (long)g_slide);
         install();
         install_shader_hook();
     }
