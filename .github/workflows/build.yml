@@ -4,15 +4,24 @@ on:
   workflow_dispatch:
 jobs:
   build:
-    runs-on:  macos-15-intel
+    # keep the runs-on label that already works for you (macos-15-intel / macos-latest / ...)
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch Lua source
+        run: |
+          curl -fsSL https://www.lua.org/ftp/lua-5.4.7.tar.gz -o lua.tgz || curl -fsSL https://www.lua.org/ftp/lua-5.4.6.tar.gz -o lua.tgz
+          tar xzf lua.tgz
+          mv lua-5.4.* lua
+          ls lua/src | head -5
       - name: Compile arm64 iOS dylib
         run: |
+          S=lua/src
+          LUASRC="$S/lapi.c $S/lcode.c $S/lctype.c $S/ldebug.c $S/ldo.c $S/ldump.c $S/lfunc.c $S/lgc.c $S/llex.c $S/lmem.c $S/lobject.c $S/lopcodes.c $S/lparser.c $S/lstate.c $S/lstring.c $S/ltable.c $S/ltm.c $S/lundump.c $S/lvm.c $S/lzio.c $S/lauxlib.c $S/lbaselib.c $S/lcorolib.c $S/lmathlib.c $S/lstrlib.c $S/ltablib.c $S/lutf8lib.c"
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=13.0 \
-            -fobjc-arc -dynamiclib -framework Foundation \
+            -fobjc-arc -dynamiclib -framework Foundation -I$S \
             -install_name @rpath/cleoprobe.dylib \
-            -o cleoprobe.dylib probe.m
+            -o cleoprobe.dylib probe.m $LUASRC
           file cleoprobe.dylib
       - uses: actions/upload-artifact@v4
         with:
