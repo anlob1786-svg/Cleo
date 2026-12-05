@@ -1,4 +1,4 @@
-// cleo-loader v0.7 for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
+// cleo-loader v0.8 (+Lua) for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
 // Runs every .csa/.cs in Documents/CLEO/ as a game script. Log: Documents/cleo_probe.log
 //
 // How standard CLEO opcodes (0x0A8C and above) are supported:
@@ -18,6 +18,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "lua.h"
+#include "lauxlib.h"
+#include "lualib.h"
 #include <dlfcn.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
@@ -110,6 +113,7 @@ __attribute__((unused)) static void dump_player(void) {
     LOG("dump: done (%d pointers followed)", shown);
 }
 
+static void cl_lua_add_script(const char *path, const char *name);
 static void start_scripts(void) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *dir = [docs stringByAppendingPathComponent:@"CLEO"];
@@ -124,6 +128,7 @@ static void start_scripts(void) {
 
     for (NSString *f in files) {
         NSString *ext = f.pathExtension.lowercaseString;
+        if ([ext isEqualToString:@"lua"]) { cl_lua_add_script([dir stringByAppendingPathComponent:f].fileSystemRepresentation, f.UTF8String); continue; }
         if (![ext isEqualToString:@"csa"] && ![ext isEqualToString:@"cs"]) continue;
         if (g_nscripts >= MAX_SCRIPTS) break;
         NSData *data = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:f]];
@@ -269,8 +274,140 @@ static void maybe_patch(int idx) {
     if (g_patchlogs++ < 40) LOG("patched CLEO opcode %04X at script %d pos %u", id, idx, (unsigned)(ip - si->buf));
 }
 
+
+// ============================ Lua scripting (.lua in Documents/CLEO) ============================
+// Each .lua file runs as a coroutine on the game's script thread. Scripts MUST call wait(ms) in loops.
+// API:  log(x)  wait(ms)  time()  player()  ped_pos(h)->x,y,z  ped_health(h)  set_ped_health(h,hp)
+//       peds_near(x,y,z,r[,include_dead]) -> {handles}   mem_read(off[,size])   mem_write(off,size,value)
+//       (mem offsets are relative to the game image base, like the CLEO opcodes 0A8C/0A8D)
+#define MAX_LUA 16
+typedef struct { lua_State *co; int ref; uint32_t wake; int dead; char name[48]; } LuaThread;
+static lua_State *g_L;
+static LuaThread g_lt[MAX_LUA];
+static int g_nlt, g_in_lua;
+static uint32_t g_lua_last_ms;
+
+static uintptr_t ped_of(int32_t h) {
+    uint64_t pool = *(uint64_t *)VA(PED_POOL);
+    if (!pool || !readable(pool)) return 0;
+    uint64_t objs = *(uint64_t *)pool, flags = *(uint64_t *)(pool + 8);
+    int n = *(int32_t *)(pool + 0x10), i = h >> 8;
+    if (!objs || !flags || n <= 0 || n > 4000 || i < 0 || i >= n) return 0;
+    uint8_t fb = *(uint8_t *)(flags + i);
+    if ((fb & 0x80) || fb != (uint8_t)(h & 0xff)) return 0;
+    return (uintptr_t)(objs + (uint64_t)i * SIZEOF_PED);
+}
+static float *ped_xyz(uintptr_t ped) {
+    uint64_t mp = *(uint64_t *)(ped + 0x18);
+    if (!mp || !readable(mp) || !readable(mp + 0x3f)) return NULL;
+    return (float *)(mp + 0x30);
+}
+static int l_log(lua_State *L) { const char *s = luaL_tolstring(L, 1, NULL); LOG("[lua] %s", s); return 0; }
+static int l_wait(lua_State *L) { lua_pushinteger(L, luaL_optinteger(L, 1, 0)); return lua_yield(L, 1); }
+static int l_time(lua_State *L) { lua_pushinteger(L, *(volatile uint32_t *)VA(TIMER_MS)); return 1; }
+static int l_player(lua_State *L) { lua_pushinteger(L, *(volatile int32_t *)(VA(SCRIPT_SPACE) + VAR_PLAYER_ACTOR)); return 1; }
+static int l_ped_pos(lua_State *L) {
+    uintptr_t p = ped_of((int32_t)luaL_checkinteger(L, 1)); float *xyz = p ? ped_xyz(p) : NULL;
+    if (!xyz) { lua_pushnil(L); return 1; }
+    lua_pushnumber(L, xyz[0]); lua_pushnumber(L, xyz[1]); lua_pushnumber(L, xyz[2]); return 3;
+}
+static int l_ped_health(lua_State *L) {
+    uintptr_t p = ped_of((int32_t)luaL_checkinteger(L, 1));
+    if (!p) { lua_pushnil(L); return 1; }
+    lua_pushnumber(L, *(float *)(p + 0x6ac)); return 1;
+}
+static int l_set_ped_health(lua_State *L) {
+    uintptr_t p = ped_of((int32_t)luaL_checkinteger(L, 1)); float hp = (float)luaL_checknumber(L, 2);
+    if (!p) { lua_pushboolean(L, 0); return 1; }
+    *(float *)(p + 0x6ac) = hp; lua_pushboolean(L, 1); return 1;
+}
+static int l_peds_near(lua_State *L) {
+    float x = (float)luaL_checknumber(L, 1), y = (float)luaL_checknumber(L, 2), z = (float)luaL_checknumber(L, 3), r = (float)luaL_checknumber(L, 4);
+    int dead = lua_toboolean(L, 5), k = 0;
+    lua_newtable(L);
+    uint64_t pool = *(uint64_t *)VA(PED_POOL);
+    if (!pool || !readable(pool)) return 1;
+    uint64_t objs = *(uint64_t *)pool, flags = *(uint64_t *)(pool + 8);
+    int n = *(int32_t *)(pool + 0x10);
+    int32_t player = *(int32_t *)(VA(SCRIPT_SPACE) + VAR_PLAYER_ACTOR);
+    if (!objs || !flags || n <= 0 || n > 4000) return 1;
+    for (int i = 0; i < n; i++) {
+        uint8_t fb = *(uint8_t *)(flags + i);
+        if (fb & 0x80) continue;
+        int32_t h = (i << 8) | fb; if (h == player) continue;
+        uintptr_t ped = (uintptr_t)(objs + (uint64_t)i * SIZEOF_PED);
+        float *p = ped_xyz(ped); if (!p) continue;
+        float dx = p[0] - x, dy = p[1] - y, dz = p[2] - z;
+        if (dx * dx + dy * dy + dz * dz > r * r) continue;
+        if (!dead && *(float *)(ped + 0x6ac) <= 0.0f) continue;
+        lua_pushinteger(L, h); lua_rawseti(L, -2, ++k);
+    }
+    return 1;
+}
+static int l_mem_read(lua_State *L) {
+    uint32_t off = (uint32_t)luaL_checkinteger(L, 1); int size = (int)luaL_optinteger(L, 2, 4);
+    uint32_t val = 0; vm_size_t out = 0;
+    if ((size != 1 && size != 2 && size != 4) ||
+        vm_read_overwrite(mach_task_self(), (uintptr_t)_dyld_get_image_header(0) + off, size, (vm_address_t)&val, &out) != KERN_SUCCESS) { lua_pushnil(L); return 1; }
+    lua_pushinteger(L, val); return 1;
+}
+static int l_mem_write(lua_State *L) {
+    uint32_t off = (uint32_t)luaL_checkinteger(L, 1); int size = (int)luaL_checkinteger(L, 2); uint32_t val = (uint32_t)luaL_checkinteger(L, 3);
+    int r = (size == 1 || size == 2 || size == 4) ? safe_write((uintptr_t)_dyld_get_image_header(0) + off, &val, size) : -5;
+    lua_pushboolean(L, r == 0); return 1;
+}
+static void cl_lua_ensure(void) {
+    if (g_L) return;
+    g_L = luaL_newstate();
+    luaL_requiref(g_L, "_G", luaopen_base, 1); lua_pop(g_L, 1);
+    luaL_requiref(g_L, LUA_COLIBNAME, luaopen_coroutine, 1); lua_pop(g_L, 1);
+    luaL_requiref(g_L, LUA_TABLIBNAME, luaopen_table, 1); lua_pop(g_L, 1);
+    luaL_requiref(g_L, LUA_STRLIBNAME, luaopen_string, 1); lua_pop(g_L, 1);
+    luaL_requiref(g_L, LUA_MATHLIBNAME, luaopen_math, 1); lua_pop(g_L, 1);
+    luaL_requiref(g_L, LUA_UTF8LIBNAME, luaopen_utf8, 1); lua_pop(g_L, 1);
+    lua_register(g_L, "log", l_log);           lua_register(g_L, "wait", l_wait);
+    lua_register(g_L, "time", l_time);         lua_register(g_L, "player", l_player);
+    lua_register(g_L, "ped_pos", l_ped_pos);   lua_register(g_L, "ped_health", l_ped_health);
+    lua_register(g_L, "set_ped_health", l_set_ped_health); lua_register(g_L, "peds_near", l_peds_near);
+    lua_register(g_L, "mem_read", l_mem_read); lua_register(g_L, "mem_write", l_mem_write);
+    LOG("lua state ready (%s)", LUA_RELEASE);
+}
+static void cl_lua_add_script(const char *path, const char *name) {
+    if (g_nlt >= MAX_LUA) { LOG("too many lua scripts, skipping %s", name); return; }
+    cl_lua_ensure();
+    if (luaL_loadfile(g_L, path) != LUA_OK) { LOG("lua load error in %s: %s", name, lua_tostring(g_L, -1)); lua_pop(g_L, 1); return; }
+    lua_State *co = lua_newthread(g_L);
+    lua_pushvalue(g_L, -2); lua_xmove(g_L, co, 1);
+    int ref = luaL_ref(g_L, LUA_REGISTRYINDEX);   // pops the thread (keeps it alive)
+    lua_pop(g_L, 1);                              // pops the function
+    LuaThread *t = &g_lt[g_nlt++]; t->co = co; t->ref = ref; t->wake = 0; t->dead = 0;
+    strlcpy(t->name, name, sizeof(t->name));
+    LOG("lua script loaded: %s", name);
+}
+static void cl_lua_tick(void) {
+    if (!g_L || !g_nlt || g_in_lua) return;
+    uint32_t now = *(volatile uint32_t *)VA(TIMER_MS);
+    if (now == g_lua_last_ms) return;            // run once per game-time step
+    g_lua_last_ms = now; g_in_lua = 1;
+    for (int i = 0; i < g_nlt; i++) {
+        LuaThread *t = &g_lt[i];
+        if (t->dead || now < t->wake) continue;
+        int nres = 0, st = lua_resume(t->co, g_L, 0, &nres);
+        if (st == LUA_YIELD) {
+            lua_Integer ms = nres > 0 ? lua_tointeger(t->co, -1) : 0; lua_pop(t->co, nres);
+            t->wake = now + (uint32_t)(ms > 0 ? ms : 0);
+        } else {
+            t->dead = 1;
+            if (st == LUA_OK) LOG("lua script finished: %s", t->name);
+            else LOG("lua error in %s: %s", t->name, lua_tostring(t->co, -1));
+        }
+    }
+    g_in_lua = 0;
+}
+
 // ---- group hooks ----
 static int group_hook(void *self, int op, int g) {
+    if (g_L) cl_lua_tick();
     if (g == 0 && !g_started) {
         int32_t player = *(volatile int32_t *)(VA(SCRIPT_SPACE) + VAR_PLAYER_ACTOR);
         uint32_t now = *(volatile uint32_t *)VA(TIMER_MS);
@@ -472,7 +609,7 @@ static void loader_init(void) {
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         g_log = fopen([docs stringByAppendingPathComponent:@"cleo_probe.log"].fileSystemRepresentation, "w");
         g_slide = _dyld_get_image_vmaddr_slide(0);
-        LOG("cleo-loader v0.7 loaded, slide=%#lx", (long)g_slide);
+        LOG("cleo-loader v0.8 loaded, slide=%#lx", (long)g_slide);
         install();
         install_shader_hook();
     }
