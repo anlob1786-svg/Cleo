@@ -1,4 +1,4 @@
-// cleo-loader v1.0 (+Lua, teleport, waypoint finder, ped_getf/ped_setf) for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
+// cleo-loader v1.2 (+Lua, teleport, blips, hit_probe) for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
 // Runs every .csa/.cs in Documents/CLEO/ as a game script. Log: Documents/cleo_probe.log
 //
 // How standard CLEO opcodes (0x0A8C and above) are supported:
@@ -283,7 +283,6 @@ static void maybe_patch(int idx) {
 // Each .lua file runs as a coroutine on the game's script thread. Scripts MUST call wait(ms) in loops.
 // API:  log(x)  wait(ms)  time()  player()  ped_pos(h)->x,y,z  ped_health(h)  set_ped_health(h,hp)
 //       peds_near(x,y,z,r[,include_dead]) -> {handles}   mem_read(off[,size])   mem_write(off,size,value)
-//       ped_getf(h,off)->float  ped_setf(h,off,value)   (float field at byte offset off inside the ped struct)
 //       teleport(x,y,z)  file_read(name)  file_write(name,text)  file_append(name,text)  (files live in Documents/CLEO)
 //       (mem offsets are relative to the game image base, like the CLEO opcodes 0A8C/0A8D)
 #define MAX_LUA 16
@@ -400,20 +399,6 @@ static int l_teleport(lua_State *L) {
     LOG("[teleport] -> %.1f %.1f %.1f", x, y, z);
     lua_pushboolean(L, 1); return 1;
 }
-
-// ped_getf(h, off) -> float stored at byte offset 'off' inside the ped struct (nil if invalid)
-// ped_setf(h, off, value) -> true/false
-static int l_ped_getf(lua_State *L) {
-    uintptr_t p = ped_of((int32_t)luaL_checkinteger(L, 1)); lua_Integer off = luaL_checkinteger(L, 2);
-    if (!p || off < 0 || off > SIZEOF_PED - 4 || (off & 3)) { lua_pushnil(L); return 1; }
-    lua_pushnumber(L, *(float *)(p + off)); return 1;
-}
-static int l_ped_setf(lua_State *L) {
-    uintptr_t p = ped_of((int32_t)luaL_checkinteger(L, 1)); lua_Integer off = luaL_checkinteger(L, 2); float v = (float)luaL_checknumber(L, 3);
-    if (!p || off < 0 || off > SIZEOF_PED - 4 || (off & 3)) { lua_pushboolean(L, 0); return 1; }
-    *(float *)(p + off) = v; lua_pushboolean(L, 1); return 1;
-}
-
 // text files, restricted to Documents/CLEO/
 static int safe_fname(const char *n) { return n && *n && !strchr(n, '/') && !strstr(n, ".."); }
 static int l_file_read(lua_State *L) {
@@ -518,6 +503,101 @@ static int l_scan_analyze(lua_State *L) {
     LOG("scan: %d candidate word(s) listed (snapshots=%d)", total, n);
     return 0;
 }
+
+// ---- radar blips: CRadar::ms_RadarTrace (found via the create-blip opcode 0167 -> SetCoordBlip at 0x1001f47d4) ----
+// entry = 0x30 bytes, 250 entries: +0 color, +4 entity, +8 x,y,z (floats), +0x14 counter(u16), +0x28 sprite(u8),
+//         +0x29 flags (bit1 = in use), +0x2a more flags.  Handle = counter<<16 | index.
+#define RADAR_TRACE  0x100791bf0ULL
+#define RADAR_N      250
+#define RADAR_STRIDE 0x30
+static int l_blips(lua_State *L) {
+    lua_newtable(L);
+    uint8_t *base = (uint8_t *)VA(RADAR_TRACE); int k = 0;
+    if (!readable((uintptr_t)base) || !readable((uintptr_t)base + RADAR_N * RADAR_STRIDE - 1)) return 1;
+    for (int i = 0; i < RADAR_N; i++) {
+        uint8_t *e = base + i * RADAR_STRIDE;
+        if (!(e[0x29] & 2)) continue;                              // not in use
+        float x, y, z; uint32_t color, ent; uint16_t counter;
+        memcpy(&color, e, 4); memcpy(&ent, e + 4, 4); memcpy(&x, e + 8, 4); memcpy(&y, e + 12, 4); memcpy(&z, e + 16, 4); memcpy(&counter, e + 0x14, 2);
+        lua_newtable(L);
+        lua_pushinteger(L, i);              lua_setfield(L, -2, "i");
+        lua_pushnumber(L, x);               lua_setfield(L, -2, "x");
+        lua_pushnumber(L, y);               lua_setfield(L, -2, "y");
+        lua_pushnumber(L, z);               lua_setfield(L, -2, "z");
+        lua_pushinteger(L, color);          lua_setfield(L, -2, "color");
+        lua_pushinteger(L, ent);            lua_setfield(L, -2, "entity");
+        lua_pushinteger(L, e[0x28]);        lua_setfield(L, -2, "sprite");
+        lua_pushinteger(L, e[0x29]);        lua_setfield(L, -2, "flags");
+        lua_pushinteger(L, e[0x2a]);        lua_setfield(L, -2, "flags2");
+        lua_pushinteger(L, ((int)counter << 16) | i); lua_setfield(L, -2, "handle");
+        lua_rawseti(L, -2, ++k);
+    }
+    return 1;
+}
+
+// ---- hitbox research: locate CPedModelInfo objects and look for the hit sphere arrays ----
+#define PEDMODELINFO_VPTR 0x1004a6a50ULL   // vptr value of CPedModelInfo objects (from RTTI)
+static int find_spheres(const uint8_t *buf, size_t len, const char *tag) {
+    int found = 0;
+    for (size_t o = 0; o + 20 * 6 <= len; o += 4) {
+        int k = 0;
+        while (o + 20 * (k + 1) <= len) {
+            float f[4]; memcpy(f, buf + o + 20 * k, 16);
+            if (!(isfinite(f[0]) && isfinite(f[1]) && isfinite(f[2]) && isfinite(f[3]))) break;
+            if (fabsf(f[0]) > 2.5f || fabsf(f[1]) > 2.5f || fabsf(f[2]) > 2.5f || f[3] < 0.04f || f[3] > 0.8f) break;
+            k++;
+        }
+        if (k >= 6) {
+            float f0[4]; memcpy(f0, buf + o, 16);
+            LOG("  SPHERES? %s +%#zx: %d records, first (%.2f %.2f %.2f r=%.3f)", tag, o, k, f0[0], f0[1], f0[2], f0[3]);
+            found++; o += 20 * k - 4;
+        }
+    }
+    return found;
+}
+static int l_hit_probe(lua_State *L) {
+    uintptr_t V = VA(PEDMODELINFO_VPTR);
+    uint8_t *start = (uint8_t *)VA(SCAN_START);
+    int hits = 0; uint64_t firstptr = 0;
+    LOG("hit_probe: looking for CPedModelInfo (vptr %#lx)", (long)V);
+    for (size_t off = 0; off + 8 <= SCAN_SIZE; off += 8) {
+        uint64_t v = *(uint64_t *)(start + off);
+        if (v < 0x100000000ULL || v > 0x400000000ULL || (v & 7)) continue;
+        uint64_t vp = 0; vm_size_t out = 0;
+        if (vm_read_overwrite(mach_task_self(), v, 8, (vm_address_t)&vp, &out) != KERN_SUCCESS || vp != V) continue;
+        if (hits < 40) LOG("  modelinfo ref at data+%#zx (image off %#llx) -> %#llx", off, (unsigned long long)(SCAN_START - 0x100000000ULL) + off, (unsigned long long)v);
+        if (!hits) firstptr = v;
+        hits++;
+    }
+    LOG("hit_probe: %d reference(s) to CPedModelInfo objects", hits);
+    if (firstptr) {
+        uint8_t obj[0x100]; vm_size_t out = 0;
+        if (vm_read_overwrite(mach_task_self(), firstptr, sizeof(obj), (vm_address_t)obj, &out) == KERN_SUCCESS) {
+            for (size_t i = 0; i < sizeof(obj); i += 16) {
+                char line[96]; int n = 0; for (size_t j = 0; j < 16; j++) n += snprintf(line + n, sizeof(line) - n, "%02x ", obj[i + j]);
+                LOG("MI +%03zx: %s", i, line);
+            }
+            for (size_t i = 8; i < sizeof(obj); i += 8) {
+                uint64_t p; memcpy(&p, obj + i, 8);
+                if (p < 0x100000000ULL || p > 0x400000000ULL || !readable(p)) continue;
+                uint8_t reg[0x400]; vm_size_t o2 = 0; char tag[48];
+                if (vm_read_overwrite(mach_task_self(), p, sizeof(reg), (vm_address_t)reg, &o2) != KERN_SUCCESS) continue;
+                snprintf(tag, sizeof(tag), "MI+%zx->%#llx", i, (unsigned long long)p);
+                find_spheres(reg, o2, tag);
+                for (size_t k = 0; k + 8 <= 0x100 && k + 8 <= o2; k += 8) {          // second level pointers
+                    uint64_t p2; memcpy(&p2, reg + k, 8);
+                    if (p2 < 0x100000000ULL || p2 > 0x400000000ULL || !readable(p2)) continue;
+                    uint8_t reg2[0x400]; vm_size_t o3 = 0; char tag2[80];
+                    if (vm_read_overwrite(mach_task_self(), p2, sizeof(reg2), (vm_address_t)reg2, &o3) != KERN_SUCCESS) continue;
+                    snprintf(tag2, sizeof(tag2), "MI+%zx->%#llx +%zx->%#llx", i, (unsigned long long)p, k, (unsigned long long)p2);
+                    find_spheres(reg2, o3, tag2);
+                }
+            }
+        }
+    }
+    LOG("hit_probe: done");
+    return 0;
+}
 static void cl_lua_ensure(void) {
     if (g_L) return;
     g_L = luaL_newstate();
@@ -533,7 +613,7 @@ static void cl_lua_ensure(void) {
     lua_register(g_L, "set_ped_health", l_set_ped_health); lua_register(g_L, "peds_near", l_peds_near);
     lua_register(g_L, "mem_read", l_mem_read); lua_register(g_L, "mem_write", l_mem_write);
     lua_register(g_L, "teleport", l_teleport);
-    lua_register(g_L, "ped_getf", l_ped_getf);   lua_register(g_L, "ped_setf", l_ped_setf);
+    lua_register(g_L, "blips", l_blips); lua_register(g_L, "hit_probe", l_hit_probe);
     lua_register(g_L, "scan_snap", l_scan_snap); lua_register(g_L, "scan_analyze", l_scan_analyze);
     lua_register(g_L, "snap", l_snap); lua_register(g_L, "report", l_report);
     lua_register(g_L, "file_read", l_file_read); lua_register(g_L, "file_write", l_file_write); lua_register(g_L, "file_append", l_file_append);
@@ -776,7 +856,7 @@ static void loader_init(void) {
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         g_log = fopen([docs stringByAppendingPathComponent:@"cleo_probe.log"].fileSystemRepresentation, "w");
         g_slide = _dyld_get_image_vmaddr_slide(0);
-        LOG("cleo-loader v1.0 loaded, slide=%#lx", (long)g_slide);
+        LOG("cleo-loader v1.2 loaded, slide=%#lx", (long)g_slide);
         install();
         install_shader_hook();
     }
