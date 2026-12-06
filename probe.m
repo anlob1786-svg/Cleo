@@ -1,4 +1,4 @@
-// cleo-loader v1.0 (+Lua, teleport, waypoint finder) for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
+// cleo-loader v1.0 (+Lua, teleport, waypoint finder, ped_getf/ped_setf) for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
 // Runs every .csa/.cs in Documents/CLEO/ as a game script. Log: Documents/cleo_probe.log
 //
 // How standard CLEO opcodes (0x0A8C and above) are supported:
@@ -283,6 +283,7 @@ static void maybe_patch(int idx) {
 // Each .lua file runs as a coroutine on the game's script thread. Scripts MUST call wait(ms) in loops.
 // API:  log(x)  wait(ms)  time()  player()  ped_pos(h)->x,y,z  ped_health(h)  set_ped_health(h,hp)
 //       peds_near(x,y,z,r[,include_dead]) -> {handles}   mem_read(off[,size])   mem_write(off,size,value)
+//       ped_getf(h,off)->float  ped_setf(h,off,value)   (float field at byte offset off inside the ped struct)
 //       teleport(x,y,z)  file_read(name)  file_write(name,text)  file_append(name,text)  (files live in Documents/CLEO)
 //       (mem offsets are relative to the game image base, like the CLEO opcodes 0A8C/0A8D)
 #define MAX_LUA 16
@@ -399,6 +400,20 @@ static int l_teleport(lua_State *L) {
     LOG("[teleport] -> %.1f %.1f %.1f", x, y, z);
     lua_pushboolean(L, 1); return 1;
 }
+
+// ped_getf(h, off) -> float stored at byte offset 'off' inside the ped struct (nil if invalid)
+// ped_setf(h, off, value) -> true/false
+static int l_ped_getf(lua_State *L) {
+    uintptr_t p = ped_of((int32_t)luaL_checkinteger(L, 1)); lua_Integer off = luaL_checkinteger(L, 2);
+    if (!p || off < 0 || off > SIZEOF_PED - 4 || (off & 3)) { lua_pushnil(L); return 1; }
+    lua_pushnumber(L, *(float *)(p + off)); return 1;
+}
+static int l_ped_setf(lua_State *L) {
+    uintptr_t p = ped_of((int32_t)luaL_checkinteger(L, 1)); lua_Integer off = luaL_checkinteger(L, 2); float v = (float)luaL_checknumber(L, 3);
+    if (!p || off < 0 || off > SIZEOF_PED - 4 || (off & 3)) { lua_pushboolean(L, 0); return 1; }
+    *(float *)(p + off) = v; lua_pushboolean(L, 1); return 1;
+}
+
 // text files, restricted to Documents/CLEO/
 static int safe_fname(const char *n) { return n && *n && !strchr(n, '/') && !strstr(n, ".."); }
 static int l_file_read(lua_State *L) {
@@ -518,6 +533,7 @@ static void cl_lua_ensure(void) {
     lua_register(g_L, "set_ped_health", l_set_ped_health); lua_register(g_L, "peds_near", l_peds_near);
     lua_register(g_L, "mem_read", l_mem_read); lua_register(g_L, "mem_write", l_mem_write);
     lua_register(g_L, "teleport", l_teleport);
+    lua_register(g_L, "ped_getf", l_ped_getf);   lua_register(g_L, "ped_setf", l_ped_setf);
     lua_register(g_L, "scan_snap", l_scan_snap); lua_register(g_L, "scan_analyze", l_scan_analyze);
     lua_register(g_L, "snap", l_snap); lua_register(g_L, "report", l_report);
     lua_register(g_L, "file_read", l_file_read); lua_register(g_L, "file_write", l_file_write); lua_register(g_L, "file_append", l_file_append);
