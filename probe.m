@@ -1,4 +1,4 @@
-// cleo-loader v0.10 (+Lua, teleport, waypoint finder) for // cleo-loader v0.10 (+Lua, teleport, waypoint finder) for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
+// cleo-loader v1.0 (+Lua, teleport, waypoint finder) for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
 // Runs every .csa/.cs in Documents/CLEO/ as a game script. Log: Documents/cleo_probe.log
 //
 // How standard CLEO opcodes (0x0A8C and above) are supported:
@@ -461,6 +461,48 @@ static int l_report(lua_State *L) {
     LOG("report done: %d pairs shown, %d other single candidates", shown, singles);
     return 0;
 }
+
+// ---- waypoint finder: snapshot the game's data segment several times and report words that go A -> B -> A ----
+#define SCAN_START 0x1004b8000ULL
+#define SCAN_SIZE  0x4ec000
+#define SCAN_MAX   16
+static uint32_t *g_scan[SCAN_MAX]; static int g_nscan;
+static int l_scan_snap(lua_State *L) {
+    if (g_nscan >= SCAN_MAX) { lua_pushboolean(L, 0); return 1; }
+    uint32_t *buf = (uint32_t *)malloc(SCAN_SIZE);
+    if (!buf) { lua_pushboolean(L, 0); return 1; }
+    for (size_t off = 0; off < SCAN_SIZE; off += 0x10000) {
+        size_t chunk = SCAN_SIZE - off < 0x10000 ? SCAN_SIZE - off : 0x10000; vm_size_t out = 0;
+        if (vm_read_overwrite(mach_task_self(), VA(SCAN_START) + off, chunk, (vm_address_t)((uint8_t *)buf + off), &out) != KERN_SUCCESS)
+            memset((uint8_t *)buf + off, 0, chunk);
+    }
+    g_scan[g_nscan++] = buf; lua_pushinteger(L, g_nscan); return 1;
+}
+static int l_scan_analyze(lua_State *L) {
+    int n = g_nscan;
+    if (n < 6) { LOG("scan: need at least 6 snapshots, have %d", n); return 0; }
+    size_t words = SCAN_SIZE / 4; int total = 0;
+    for (int pass = 0; pass < 2; pass++) {              // pass 0: values that look like map coordinates, pass 1: the rest
+        int shown = 0;
+        for (size_t w = 0; w < words && shown < 200; w++) {
+            uint32_t rv[4]; int rl[4], nr = 0;
+            for (int i = 0; i < n; i++) {
+                uint32_t v = g_scan[i][w];
+                if (nr == 0 || rv[nr - 1] != v) { if (nr == 3) { nr = 4; break; } rv[nr] = v; rl[nr] = 1; nr++; }
+                else rl[nr - 1]++;
+            }
+            if (nr != 3 || rv[0] != rv[2] || rl[0] < 2 || rl[1] < 2 || rl[2] < 2) continue;
+            float f; memcpy(&f, &rv[1], 4);
+            int floaty = (isfinite(f) && fabsf(f) > 1.0f && fabsf(f) <= 3500.0f);
+            if ((pass == 0) != floaty) continue;
+            LOG("WPCAND%s off=%#llx before/after=%08x -> %08x (as float %.3f) runs=%d,%d,%d", floaty ? "*" : " ",
+                (unsigned long long)(SCAN_START - 0x100000000ULL) + w * 4, rv[0], rv[1], f, rl[0], rl[1], rl[2]);
+            shown++; total++;
+        }
+    }
+    LOG("scan: %d candidate word(s) listed (snapshots=%d)", total, n);
+    return 0;
+}
 static void cl_lua_ensure(void) {
     if (g_L) return;
     g_L = luaL_newstate();
@@ -476,6 +518,7 @@ static void cl_lua_ensure(void) {
     lua_register(g_L, "set_ped_health", l_set_ped_health); lua_register(g_L, "peds_near", l_peds_near);
     lua_register(g_L, "mem_read", l_mem_read); lua_register(g_L, "mem_write", l_mem_write);
     lua_register(g_L, "teleport", l_teleport);
+    lua_register(g_L, "scan_snap", l_scan_snap); lua_register(g_L, "scan_analyze", l_scan_analyze);
     lua_register(g_L, "snap", l_snap); lua_register(g_L, "report", l_report);
     lua_register(g_L, "file_read", l_file_read); lua_register(g_L, "file_write", l_file_write); lua_register(g_L, "file_append", l_file_append);
     LOG("lua state ready (%s)", LUA_RELEASE);
@@ -717,7 +760,7 @@ static void loader_init(void) {
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         g_log = fopen([docs stringByAppendingPathComponent:@"cleo_probe.log"].fileSystemRepresentation, "w");
         g_slide = _dyld_get_image_vmaddr_slide(0);
-        LOG("cleo-loader v0.10 loaded, slide=%#lx", (long)g_slide);
+        LOG("cleo-loader v1.0 loaded, slide=%#lx", (long)g_slide);
         install();
         install_shader_hook();
     }
