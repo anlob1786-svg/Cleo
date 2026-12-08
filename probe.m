@@ -187,33 +187,57 @@ static volatile int g_btn_repair;
 + (void)tapRepair { g_btn_repair = 1; }
 @end
 
+static UIButton *g_repair_btn;
+static dispatch_source_t g_btn_timer;
+
+// topmost visible window (the game swaps windows/views when you press Play, so we re-check every second)
+static UIWindow *current_window(void) {
+    Class appC = NSClassFromString(@"UIApplication"), sceneC = NSClassFromString(@"UIWindowScene");
+    if (!appC || !sceneC) return nil;
+    id app = [(id)appC performSelector:@selector(sharedApplication)];
+    UIWindow *best = nil;
+    for (id sc in [app performSelector:@selector(connectedScenes)]) {
+        if (![sc isKindOfClass:sceneC]) continue;
+        for (UIWindow *x in [sc performSelector:@selector(windows)]) {
+            if (x.hidden || x.alpha < 0.01) continue;
+            if (!best || x.windowLevel > best.windowLevel || (x.windowLevel == best.windowLevel && x.isKeyWindow)) best = x;
+        }
+    }
+    return best;
+}
+static void repair_button_tick(void) {
+    UIWindow *w = current_window();
+    if (!w || !g_repair_btn) return;
+    CGFloat right = w.safeAreaInsets.right;
+    g_repair_btn.frame = CGRectMake(w.bounds.size.width - 96 - right, w.bounds.size.height * 0.35, 80, 44);
+    if (g_repair_btn.superview != w) {
+        [g_repair_btn removeFromSuperview];
+        [w addSubview:g_repair_btn];
+        LOG("repair button (re)attached to window %p", (void *)w);
+    } else {
+        [w bringSubviewToFront:g_repair_btn];
+    }
+}
 static void add_repair_button(int tries) {
     // UIKit classes are looked up at runtime (NSClassFromString), so no -framework UIKit link flag is needed.
+    (void)tries;
     dispatch_async(dispatch_get_main_queue(), ^{
-        Class appC = NSClassFromString(@"UIApplication"), sceneC = NSClassFromString(@"UIWindowScene");
+        if (g_repair_btn) return;
         Class btnC = NSClassFromString(@"UIButton"), colC = NSClassFromString(@"UIColor"), fontC = NSClassFromString(@"UIFont");
-        UIWindow *w = nil;
-        if (appC && sceneC) {
-            id app = [(id)appC performSelector:@selector(sharedApplication)];
-            for (id sc in [app performSelector:@selector(connectedScenes)]) {
-                if (![sc isKindOfClass:sceneC]) continue;
-                for (UIWindow *x in [sc performSelector:@selector(windows)]) if (x.isKeyWindow) w = x;
-            }
-        }
-        if (!w || !btnC || !colC || !fontC) {
-            if (tries > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ add_repair_button(tries - 1); });
-            else LOG("repair button: no window found");
-            return;
-        }
+        if (!btnC || !colC || !fontC) { LOG("repair button: UIKit classes not found"); return; }
         UIButton *b = [(id)btnC buttonWithType:UIButtonTypeCustom];
-        b.frame = CGRectMake(w.bounds.size.width - 96, w.bounds.size.height * 0.35, 80, 44);
+        b.frame = CGRectMake(0, 0, 80, 44);
         b.backgroundColor = [(id)colC colorWithWhite:0 alpha:0.45];
         b.layer.cornerRadius = 10;
         [b setTitle:@"\U0001F527 ซ่อม" forState:UIControlStateNormal];
         b.titleLabel.font = [(id)fontC boldSystemFontOfSize:15];
         [b addTarget:[CLBtnTarget class] action:@selector(tapRepair) forControlEvents:UIControlEventTouchUpInside];
-        [w addSubview:b];
-        LOG("repair button added");
+        g_repair_btn = b;
+        g_btn_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_timer(g_btn_timer, dispatch_time(DISPATCH_TIME_NOW, 0), 1 * NSEC_PER_SEC, 100 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(g_btn_timer, ^{ repair_button_tick(); });
+        dispatch_resume(g_btn_timer);
+        LOG("repair button created (re-attached to the top window every second)");
     });
 }
 
