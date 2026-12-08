@@ -1,4 +1,4 @@
-// cleo-loader v1.2 (+Lua, teleport, blips, hit_probe) for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
+// cleo-loader v1.2 (+Lua, teleport, blips, hit_probe, on-screen repair button) for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
 // Runs every .csa/.cs in Documents/CLEO/ as a game script. Log: Documents/cleo_probe.log
 //
 // How standard CLEO opcodes (0x0A8C and above) are supported:
@@ -10,7 +10,12 @@
 //   the CLEO opcode natively. Unsupported CLEO opcodes terminate that script (logged).
 // Memory opcode addresses are OFFSETS from the game image base (file VA - 0x100000000).
 // Legacy numbering from v0.2 still works: 2698 = write memory, 2699 = read memory.
+//
+// On-screen button: a floating repair button is added to the game window ~8 s after launch.
+//   CLEO opcode 0AB0 (key_pressed) with key 112 returns true once per tap (see repaircar.csa).
+//   NOTE: this needs UIKit -> build with  -framework UIKit  (plus Foundation as before).
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach/mach.h>
 #include <stdarg.h>
@@ -173,6 +178,39 @@ static int safe_write(uintptr_t addr, const void *data, size_t size) {
     return 0;
 }
 
+// ---- on-screen repair button (UIKit overlay). Tap sets g_btn_repair; CLEO key 112 consumes it ----
+static volatile int g_btn_repair;
+@interface CLBtnTarget : NSObject
++ (void)tapRepair;
+@end
+@implementation CLBtnTarget
++ (void)tapRepair { g_btn_repair = 1; }
+@end
+
+static void add_repair_button(int tries) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *w = nil;
+        for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+            if (![sc isKindOfClass:UIWindowScene.class]) continue;
+            for (UIWindow *x in ((UIWindowScene *)sc).windows) if (x.isKeyWindow) w = x;
+        }
+        if (!w) {
+            if (tries > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ add_repair_button(tries - 1); });
+            else LOG("repair button: no window found");
+            return;
+        }
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+        b.frame = CGRectMake(w.bounds.size.width - 96, w.bounds.size.height * 0.35, 80, 44);
+        b.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+        b.layer.cornerRadius = 10;
+        [b setTitle:@"\U0001F527 ซ่อม" forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+        [b addTarget:[CLBtnTarget class] action:@selector(tapRepair) forControlEvents:UIControlEventTouchUpInside];
+        [w addSubview:b];
+        LOG("repair button added");
+    });
+}
+
 // ---- CLEO opcode implementations ----
 static int g_oplogs, g_ae1logs;
 static int g_find_idx[MAX_SCRIPTS];
@@ -241,10 +279,11 @@ static int exec_cleo(void *self, int id) {
         ((SetCond_t)VA(FN_UPDATECOMPARE))(self, found != -1);
         if (found != -1 && g_ae1logs++ < 25) LOG("CLEO 0AE1 near (%.1f %.1f %.1f) r=%.2f pool=%d others_alive=%d nearest=%.1f -> candidates=%d found=%#x", x, y, z, r, n, used, used ? sqrtf(best) : -1.0f, cnt, found);
         return 0; }
-    case 0x0AB0: {  // key_pressed key -> condition (no keyboard on iOS: always false)
+    case 0x0AB0: {  // key_pressed key -> condition. No keyboard on iOS; key 112 = on-screen repair button (one tap = one true)
         Collect(self, 1);
-        ((SetCond_t)VA(FN_UPDATECOMPARE))(self, 0);
-        if (g_oplogs++ < 40) LOG("CLEO 0AB0 key_pressed %d -> false", P[0]);
+        int hit = 0;
+        if (P[0] == 112) { hit = g_btn_repair; g_btn_repair = 0; }
+        ((SetCond_t)VA(FN_UPDATECOMPARE))(self, hit);
         return 0; }
     default: {
         LOG("UNSUPPORTED CLEO opcode %04X -> terminating this script", id);
@@ -856,8 +895,9 @@ static void loader_init(void) {
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         g_log = fopen([docs stringByAppendingPathComponent:@"cleo_probe.log"].fileSystemRepresentation, "w");
         g_slide = _dyld_get_image_vmaddr_slide(0);
-        LOG("cleo-loader v1.2 loaded, slide=%#lx", (long)g_slide);
+        LOG("cleo-loader v1.2 (+repair button) loaded, slide=%#lx", (long)g_slide);
         install();
         install_shader_hook();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ add_repair_button(15); });
     }
 }
