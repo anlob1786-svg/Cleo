@@ -184,7 +184,7 @@ static volatile int g_btn_repair;
 + (void)tapRepair;
 @end
 @implementation CLBtnTarget
-+ (void)tapRepair { g_btn_repair = 1; }
++ (void)tapRepair { g_btn_repair = 1; LOG("repair button tapped"); }
 @end
 
 static UIButton *g_repair_btn;
@@ -312,7 +312,7 @@ static int exec_cleo(void *self, int id) {
     case 0x0AB0: {  // key_pressed key -> condition. No keyboard on iOS; key 112 = on-screen repair button (one tap = one true)
         Collect(self, 1);
         int hit = 0;
-        if (P[0] == 112) { hit = g_btn_repair; g_btn_repair = 0; }
+        if (P[0] == 112) { hit = g_btn_repair; g_btn_repair = 0; if (hit) LOG("0AB0 key 112 -> true (script consumed the tap)"); }
         ((SetCond_t)VA(FN_UPDATECOMPARE))(self, hit);
         return 0; }
     default: {
