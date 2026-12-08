@@ -13,7 +13,7 @@
 //
 // On-screen button: a floating repair button is added to the game window ~8 s after launch.
 //   CLEO opcode 0AB0 (key_pressed) with key 112 returns true once per tap (see repaircar.csa).
-//   NOTE: this needs UIKit -> build with  -framework UIKit  (plus Foundation as before).
+//   UIKit classes are resolved at runtime, so no extra linker flag is required.
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
@@ -188,23 +188,29 @@ static volatile int g_btn_repair;
 @end
 
 static void add_repair_button(int tries) {
+    // UIKit classes are looked up at runtime (NSClassFromString), so no -framework UIKit link flag is needed.
     dispatch_async(dispatch_get_main_queue(), ^{
+        Class appC = NSClassFromString(@"UIApplication"), sceneC = NSClassFromString(@"UIWindowScene");
+        Class btnC = NSClassFromString(@"UIButton"), colC = NSClassFromString(@"UIColor"), fontC = NSClassFromString(@"UIFont");
         UIWindow *w = nil;
-        for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
-            if (![sc isKindOfClass:UIWindowScene.class]) continue;
-            for (UIWindow *x in ((UIWindowScene *)sc).windows) if (x.isKeyWindow) w = x;
+        if (appC && sceneC) {
+            id app = [(id)appC performSelector:@selector(sharedApplication)];
+            for (id sc in [app performSelector:@selector(connectedScenes)]) {
+                if (![sc isKindOfClass:sceneC]) continue;
+                for (UIWindow *x in [sc performSelector:@selector(windows)]) if (x.isKeyWindow) w = x;
+            }
         }
-        if (!w) {
+        if (!w || !btnC || !colC || !fontC) {
             if (tries > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ add_repair_button(tries - 1); });
             else LOG("repair button: no window found");
             return;
         }
-        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+        UIButton *b = [(id)btnC buttonWithType:UIButtonTypeCustom];
         b.frame = CGRectMake(w.bounds.size.width - 96, w.bounds.size.height * 0.35, 80, 44);
-        b.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+        b.backgroundColor = [(id)colC colorWithWhite:0 alpha:0.45];
         b.layer.cornerRadius = 10;
         [b setTitle:@"\U0001F527 ซ่อม" forState:UIControlStateNormal];
-        b.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+        b.titleLabel.font = [(id)fontC boldSystemFontOfSize:15];
         [b addTarget:[CLBtnTarget class] action:@selector(tapRepair) forControlEvents:UIControlEventTouchUpInside];
         [w addSubview:b];
         LOG("repair button added");
