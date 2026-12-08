@@ -213,7 +213,7 @@ static void repair_button_tick(void) {
     if (g_repair_btn.superview != w) {
         [g_repair_btn removeFromSuperview];
         [w addSubview:g_repair_btn];
-        LOG("repair button (re)attached to window %p", (void *)w);
+        LOG("repair button (re)attached to window %p", (__bridge void *)w);
     } else {
         [w bringSubviewToFront:g_repair_btn];
     }
