@@ -1,4 +1,4 @@
-// cleo-loader v1.2 (+Lua, teleport, blips, hit_probe, on-screen repair button) for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
+// cleo-loader v1.2 (+Lua, teleport, blips, hit_probe) for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
 // Runs every .csa/.cs in Documents/CLEO/ as a game script. Log: Documents/cleo_probe.log
 //
 // How standard CLEO opcodes (0x0A8C and above) are supported:
@@ -10,12 +10,7 @@
 //   the CLEO opcode natively. Unsupported CLEO opcodes terminate that script (logged).
 // Memory opcode addresses are OFFSETS from the game image base (file VA - 0x100000000).
 // Legacy numbering from v0.2 still works: 2698 = write memory, 2699 = read memory.
-//
-// On-screen button: a floating repair button is added to the game window ~8 s after launch.
-//   CLEO opcode 0AB0 (key_pressed) with key 112 returns true once per tap (see repaircar.csa).
-//   UIKit classes are resolved at runtime, so no extra linker flag is required.
 #import <Foundation/Foundation.h>
-#import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach/mach.h>
 #include <stdarg.h>
@@ -178,69 +173,6 @@ static int safe_write(uintptr_t addr, const void *data, size_t size) {
     return 0;
 }
 
-// ---- on-screen repair button (UIKit overlay). Tap sets g_btn_repair; CLEO key 112 consumes it ----
-static volatile int g_btn_repair;
-@interface CLBtnTarget : NSObject
-+ (void)tapRepair;
-@end
-@implementation CLBtnTarget
-+ (void)tapRepair { g_btn_repair = 1; LOG("repair button tapped"); }
-@end
-
-static UIButton *g_repair_btn;
-static dispatch_source_t g_btn_timer;
-
-// topmost visible window (the game swaps windows/views when you press Play, so we re-check every second)
-static UIWindow *current_window(void) {
-    Class appC = NSClassFromString(@"UIApplication"), sceneC = NSClassFromString(@"UIWindowScene");
-    if (!appC || !sceneC) return nil;
-    id app = [(id)appC performSelector:@selector(sharedApplication)];
-    UIWindow *best = nil;
-    for (id sc in [app performSelector:@selector(connectedScenes)]) {
-        if (![sc isKindOfClass:sceneC]) continue;
-        for (UIWindow *x in [sc performSelector:@selector(windows)]) {
-            if (x.hidden || x.alpha < 0.01) continue;
-            if (!best || x.windowLevel > best.windowLevel || (x.windowLevel == best.windowLevel && x.isKeyWindow)) best = x;
-        }
-    }
-    return best;
-}
-static void repair_button_tick(void) {
-    UIWindow *w = current_window();
-    if (!w || !g_repair_btn) return;
-    CGFloat right = w.safeAreaInsets.right;
-    g_repair_btn.frame = CGRectMake(w.bounds.size.width - 96 - right, w.bounds.size.height * 0.35, 80, 44);
-    if (g_repair_btn.superview != w) {
-        [g_repair_btn removeFromSuperview];
-        [w addSubview:g_repair_btn];
-        LOG("repair button (re)attached to window %p", (__bridge void *)w);
-    } else {
-        [w bringSubviewToFront:g_repair_btn];
-    }
-}
-static void add_repair_button(int tries) {
-    // UIKit classes are looked up at runtime (NSClassFromString), so no -framework UIKit link flag is needed.
-    (void)tries;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (g_repair_btn) return;
-        Class btnC = NSClassFromString(@"UIButton"), colC = NSClassFromString(@"UIColor"), fontC = NSClassFromString(@"UIFont");
-        if (!btnC || !colC || !fontC) { LOG("repair button: UIKit classes not found"); return; }
-        UIButton *b = [(id)btnC buttonWithType:UIButtonTypeCustom];
-        b.frame = CGRectMake(0, 0, 80, 44);
-        b.backgroundColor = [(id)colC colorWithWhite:0 alpha:0.45];
-        b.layer.cornerRadius = 10;
-        [b setTitle:@"\U0001F527 ซ่อม" forState:UIControlStateNormal];
-        b.titleLabel.font = [(id)fontC boldSystemFontOfSize:15];
-        [b addTarget:[CLBtnTarget class] action:@selector(tapRepair) forControlEvents:UIControlEventTouchUpInside];
-        g_repair_btn = b;
-        g_btn_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-        dispatch_source_set_timer(g_btn_timer, dispatch_time(DISPATCH_TIME_NOW, 0), 1 * NSEC_PER_SEC, 100 * NSEC_PER_MSEC);
-        dispatch_source_set_event_handler(g_btn_timer, ^{ repair_button_tick(); });
-        dispatch_resume(g_btn_timer);
-        LOG("repair button created (re-attached to the top window every second)");
-    });
-}
-
 // ---- CLEO opcode implementations ----
 static int g_oplogs, g_ae1logs;
 static int g_find_idx[MAX_SCRIPTS];
@@ -309,11 +241,10 @@ static int exec_cleo(void *self, int id) {
         ((SetCond_t)VA(FN_UPDATECOMPARE))(self, found != -1);
         if (found != -1 && g_ae1logs++ < 25) LOG("CLEO 0AE1 near (%.1f %.1f %.1f) r=%.2f pool=%d others_alive=%d nearest=%.1f -> candidates=%d found=%#x", x, y, z, r, n, used, used ? sqrtf(best) : -1.0f, cnt, found);
         return 0; }
-    case 0x0AB0: {  // key_pressed key -> condition. No keyboard on iOS; key 112 = on-screen repair button (one tap = one true)
+    case 0x0AB0: {  // key_pressed key -> condition (no keyboard on iOS: always false)
         Collect(self, 1);
-        int hit = 0;
-        if (P[0] == 112) { hit = g_btn_repair; g_btn_repair = 0; if (hit) LOG("0AB0 key 112 -> true (script consumed the tap)"); }
-        ((SetCond_t)VA(FN_UPDATECOMPARE))(self, hit);
+        ((SetCond_t)VA(FN_UPDATECOMPARE))(self, 0);
+        if (g_oplogs++ < 40) LOG("CLEO 0AB0 key_pressed %d -> false", P[0]);
         return 0; }
     default: {
         LOG("UNSUPPORTED CLEO opcode %04X -> terminating this script", id);
@@ -925,9 +856,8 @@ static void loader_init(void) {
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         g_log = fopen([docs stringByAppendingPathComponent:@"cleo_probe.log"].fileSystemRepresentation, "w");
         g_slide = _dyld_get_image_vmaddr_slide(0);
-        LOG("cleo-loader v1.2 (+repair button) loaded, slide=%#lx", (long)g_slide);
+        LOG("cleo-loader v1.2 loaded, slide=%#lx", (long)g_slide);
         install();
         install_shader_hook();
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ add_repair_button(15); });
     }
 }
