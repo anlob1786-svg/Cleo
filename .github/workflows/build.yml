@@ -19,7 +19,7 @@ jobs:
           S=lua/src
           LUASRC="$S/lapi.c $S/lcode.c $S/lctype.c $S/ldebug.c $S/ldo.c $S/ldump.c $S/lfunc.c $S/lgc.c $S/llex.c $S/lmem.c $S/lobject.c $S/lopcodes.c $S/lparser.c $S/lstate.c $S/lstring.c $S/ltable.c $S/ltm.c $S/lundump.c $S/lvm.c $S/lzio.c $S/lauxlib.c $S/lbaselib.c $S/lcorolib.c $S/lmathlib.c $S/lstrlib.c $S/ltablib.c $S/lutf8lib.c"
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=13.0 \
-            -fobjc-arc -dynamiclib -framework Foundation -I$S \
+            -fobjc-arc -dynamiclib -framework Foundation -framework UIKit -I$S \
             -install_name @rpath/cleoprobe.dylib \
             -o cleoprobe.dylib probe.m $LUASRC
           file cleoprobe.dylib
