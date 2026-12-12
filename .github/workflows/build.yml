@@ -23,7 +23,32 @@ jobs:
             -install_name @rpath/cleoprobe.dylib \
             -o cleoprobe.dylib probe.m $LUASRC
           file cleoprobe.dylib
+      - name: Package as .framework and .deb
+        run: |
+          mkdir -p CleoProbe.framework
+          cp cleoprobe.dylib CleoProbe.framework/CleoProbe
+          install_name_tool -id @rpath/CleoProbe.framework/CleoProbe CleoProbe.framework/CleoProbe
+          cat > CleoProbe.framework/Info.plist << 'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>CleoProbe</string>
+            <key>CFBundleIdentifier</key><string>com.cleoprobe.loader</string>
+            <key>CFBundleName</key><string>CleoProbe</string>
+            <key>CFBundlePackageType</key><string>FMWK</string>
+            <key>CFBundleShortVersionString</key><string>1.7</string>
+            <key>CFBundleVersion</key><string>1</string>
+            <key>MinimumOSVersion</key><string>13.0</string>
+            <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+          </dict></plist>
+          PLIST
+          zip -r CleoProbe.framework.zip CleoProbe.framework
+          python3 make_deb.py cleoprobe.dylib cleoprobe.deb 1.7 gtasa
+          ls -l cleoprobe.dylib CleoProbe.framework.zip cleoprobe.deb
       - uses: actions/upload-artifact@v4
         with:
-          name: cleoprobe-dylib
-          path: cleoprobe.dylib
+          name: cleoprobe-package
+          path: |
+            cleoprobe.dylib
+            CleoProbe.framework.zip
+            cleoprobe.deb
