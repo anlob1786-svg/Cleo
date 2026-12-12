@@ -1,5 +1,4 @@
 // cleo-loader v1.5 (+Lua, teleport, blips, hit_probe, hit_scale; works with 1.0.10 and 1.0.13) for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
-// (shader tools removed)
 // Runs every .csa/.cs in Documents/CLEO/ as a game script. Log: Documents/cleo_probe.log
 //
 // How standard CLEO opcodes (0x0A8C and above) are supported:
@@ -19,9 +18,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#define ENABLE_SHADER_HOOK 0   // 1 = dump/patch shaders (Documents/shaders, CLEO/shader_patch.txt); 0 = completely off
 #include "lua.h"
 #include "lauxlib.h"
 #include "lualib.h"
+#include <dlfcn.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
 
 // ---- addresses (file VAs of binary gtasa 1.0.10; runtime = VA + ASLR slide) ----
 #define TABLE_VA          0x10049ab08ULL  // opcode group handler table, 27 x 16 bytes
@@ -768,6 +771,131 @@ HK(25)
 HK(26)
 static Handler_t g_hooks[TABLE_N] = { hook_g0, hook_g1, hook_g2, hook_g3, hook_g4, hook_g5, hook_g6, hook_g7, hook_g8, hook_g9, hook_g10, hook_g11, hook_g12, hook_g13, hook_g14, hook_g15, hook_g16, hook_g17, hook_g18, hook_g19, hook_g20, hook_g21, hook_g22, hook_g23, hook_g24, hook_g25, hook_g26 };
 
+
+// ============================ shader tools (graphics) ============================
+// Hooks glShaderSource (imported symbol -> we rebind the game's pointer, no code patching).
+//  * every distinct shader source is saved to  Documents/shaders/NNN_VS.txt / NNN_FS.txt
+//  * text rules from Documents/CLEO/shader_patch.txt are applied before the shader is compiled:
+//        one rule per line:   find text ==> replace text        ('#' starts a comment)
+typedef void (*glShaderSource_t)(unsigned int shader, int count, const char *const *string, const int *length);
+static glShaderSource_t g_orig_glShaderSource;
+typedef struct { char *find; char *repl; } PatchRule;
+static PatchRule g_rules[64]; static int g_nrules = -1;
+static unsigned g_shader_hashes[512]; static int g_nshaders;
+static char g_shader_dir[1024];
+
+static int rebind_symbol(const char *name, void *replacement, void **original) {
+    const struct mach_header_64 *h = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    const struct load_command *lc = (const struct load_command *)(h + 1);
+    const struct symtab_command *st = NULL; const struct dysymtab_command *dst = NULL;
+    const struct segment_command_64 *linkedit = NULL;
+    for (uint32_t i = 0; i < h->ncmds; i++, lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize)) {
+        if (lc->cmd == LC_SYMTAB) st = (const void *)lc;
+        else if (lc->cmd == LC_DYSYMTAB) dst = (const void *)lc;
+        else if (lc->cmd == LC_SEGMENT_64 && !strcmp(((const struct segment_command_64 *)lc)->segname, "__LINKEDIT")) linkedit = (const void *)lc;
+    }
+    if (!st || !dst || !linkedit) return 0;
+    uintptr_t le = (uintptr_t)g_slide + linkedit->vmaddr - linkedit->fileoff;
+    const struct nlist_64 *syms = (const void *)(le + st->symoff);
+    const char *strtab = (const char *)(le + st->stroff);
+    const uint32_t *indirect = (const void *)(le + dst->indirectsymoff);
+    int patched = 0;
+    lc = (const struct load_command *)(h + 1);
+    for (uint32_t i = 0; i < h->ncmds; i++, lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize)) {
+        if (lc->cmd != LC_SEGMENT_64) continue;
+        const struct segment_command_64 *seg = (const void *)lc;
+        if (strcmp(seg->segname, "__DATA") && strcmp(seg->segname, "__DATA_CONST")) continue;
+        const struct section_64 *sec = (const void *)(seg + 1);
+        for (uint32_t k = 0; k < seg->nsects; k++, sec++) {
+            uint32_t type = sec->flags & 0xff;
+            if (type != 0x6 && type != 0x7) continue;          // non-lazy / lazy symbol pointers
+            const uint32_t *idx = indirect + sec->reserved1;
+            void **ptrs = (void **)((uintptr_t)g_slide + sec->addr);
+            for (uint32_t j = 0; j < sec->size / sizeof(void *); j++) {
+                uint32_t si = idx[j];
+                if (si == 0x80000000u || si == 0x40000000u) continue;   // INDIRECT_SYMBOL_ABS / LOCAL
+                const char *sn = strtab + syms[si].n_un.n_strx;
+                if (strcmp(sn, name) != 0) continue;
+                if (original && !*original) *original = ptrs[j];
+                void *val = replacement;
+                int r = safe_write((uintptr_t)&ptrs[j], &val, sizeof(val));
+                LOG("rebind %s in %s,%s slot %u -> %d", name, seg->segname, sec->sectname, j, r);
+                if (r == 0) patched++;
+            }
+        }
+    }
+    return patched;
+}
+
+static void load_rules(void) {
+    g_nrules = 0;
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *txt = [NSString stringWithContentsOfFile:[docs stringByAppendingPathComponent:@"CLEO/shader_patch.txt"] encoding:NSUTF8StringEncoding error:nil];
+    for (NSString *line in [txt componentsSeparatedByString:@"\n"]) {
+        NSString *l = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!l.length || [l hasPrefix:@"#"]) continue;
+        NSRange r = [l rangeOfString:@"==>"];
+        if (r.location == NSNotFound || g_nrules >= 64) continue;
+        NSString *f = [[l substringToIndex:r.location] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        NSString *t = [[l substringFromIndex:r.location + 3] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (!f.length) continue;
+        g_rules[g_nrules].find = strdup(f.UTF8String); g_rules[g_nrules].repl = strdup(t.UTF8String); g_nrules++;
+    }
+    LOG("shader rules loaded: %d", g_nrules);
+}
+
+static char *replace_all(char *src, const char *find, const char *repl, int *count) {
+    size_t fl = strlen(find), rl = strlen(repl), n = 0; const char *p = src;
+    while ((p = strstr(p, find))) { n++; p += fl; }
+    if (!n) return src;
+    char *out = (char *)malloc(strlen(src) + n * (rl > fl ? rl - fl : 0) + 1), *o = out; p = src;
+    const char *q;
+    while ((q = strstr(p, find))) { memcpy(o, p, q - p); o += q - p; memcpy(o, repl, rl); o += rl; p = q + fl; }
+    strcpy(o, p); free(src); *count += (int)n; return out;
+}
+
+static void my_glShaderSource(unsigned int shader, int count, const char *const *string, const int *length) {
+    size_t total = 0;
+    for (int i = 0; i < count; i++) total += (length && length[i] >= 0) ? (size_t)length[i] : strlen(string[i]);
+    char *buf = (char *)malloc(total + 1); size_t pos = 0;
+    for (int i = 0; i < count; i++) {
+        size_t l = (length && length[i] >= 0) ? (size_t)length[i] : strlen(string[i]);
+        memcpy(buf + pos, string[i], l); pos += l;
+    }
+    buf[pos] = 0;
+    // 1) dump each distinct source once
+    unsigned hsh = 5381; for (size_t i = 0; i < pos; i++) hsh = hsh * 33 + (unsigned char)buf[i];
+    int seen = 0; for (int i = 0; i < g_nshaders; i++) if (g_shader_hashes[i] == hsh) { seen = 1; break; }
+    if (!seen && g_nshaders < 512) {
+        g_shader_hashes[g_nshaders] = hsh;
+        char path[1200]; snprintf(path, sizeof(path), "%s/%03d_%s.txt", g_shader_dir, g_nshaders, strstr(buf, "gl_Position") ? "VS" : "FS");
+        FILE *f = fopen(path, "w"); if (f) { fwrite(buf, 1, pos, f); fclose(f); }
+        g_nshaders++;
+    }
+    // 2) apply user rules
+    if (g_nrules < 0) load_rules();
+    int hits = 0;
+    for (int i = 0; i < g_nrules; i++) buf = replace_all(buf, g_rules[i].find, g_rules[i].repl, &hits);
+    if (hits && !seen) LOG("shader %u: %d patch hit(s)", shader, hits);
+    const char *one = buf; int len = (int)strlen(buf);
+    if (g_orig_glShaderSource) g_orig_glShaderSource(shader, 1, &one, &len);
+    free(buf);
+}
+
+static void install_shader_hook(void) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    // opt-in: the shader hook is only installed when Documents/CLEO/shader_patch.txt exists
+    if (![[NSFileManager defaultManager] fileExistsAtPath:[docs stringByAppendingPathComponent:@"CLEO/shader_patch.txt"]]) {
+        LOG("shader hook: OFF (no CLEO/shader_patch.txt) - the game's shaders are untouched");
+        return;
+    }
+    NSString *dir = [docs stringByAppendingPathComponent:@"shaders"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    strlcpy(g_shader_dir, dir.fileSystemRepresentation, sizeof(g_shader_dir));
+    int n = rebind_symbol("_glShaderSource", (void *)my_glShaderSource, (void **)&g_orig_glShaderSource);
+    LOG("glShaderSource hook: %d slot(s) rebound, orig=%p", n, (void *)g_orig_glShaderSource);
+}
+
 static void install(void) {
     uint64_t *tbl = (uint64_t *)VA(TABLE_VA);
     BOOL ok10 = (tbl[10*2] - g_slide) == EXPECT_G1000;
@@ -804,5 +932,10 @@ static void loader_init(void) {
         g_slide = _dyld_get_image_vmaddr_slide(0);
         LOG("cleo-loader v1.5 loaded, slide=%#lx", (long)g_slide);
         install();
+#if ENABLE_SHADER_HOOK
+        install_shader_hook();
+#else
+        LOG("shader hook disabled in this build");
+#endif
     }
 }
