@@ -1,4 +1,4 @@
-// cleo-loader v1.5 (+Lua, teleport, blips, hit_probe, hit_scale; works with 1.0.10 and 1.0.13) for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
+// cleo-loader v1.6 (+Lua, teleport, blips, hit_probe, hit_scale; works with 1.0.10 and 1.0.13) for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
 // Runs every .csa/.cs in Documents/CLEO/ as a game script. Log: Documents/cleo_probe.log
 //
 // How standard CLEO opcodes (0x0A8C and above) are supported:
@@ -12,12 +12,14 @@
 // Legacy numbering from v0.2 still works: 2698 = write memory, 2699 = read memory.
 #import <Foundation/Foundation.h>
 #import <mach-o/dyld.h>
+#import <UIKit/UIKit.h>
 #import <mach/mach.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#define ENABLE_EXTERNAL_DIR 1   // 1 = ask once for a folder in Files (e.g. 'CLEO' at 'On My iPhone') and use it instead of Newthings iOS/CLEO
 #define ENABLE_SHADER_HOOK 0   // 1 = dump/patch shaders (Documents/shaders, CLEO/shader_patch.txt); 0 = completely off
 #include "lua.h"
 #include "lauxlib.h"
@@ -114,12 +116,91 @@ __attribute__((unused)) static void dump_player(void) {
     LOG("dump: done (%d pointers followed)", shown);
 }
 
+
+// ============ optional external folder (a folder the user picks once in the Files app) ============
+#if ENABLE_EXTERNAL_DIR
+static NSString *g_ext_base;                       // chosen folder path (security scoped), or nil
+static NSString * const kBookmarkKey = @"cleo_ext_bookmark";
+static NSString * const kDeclinedKey = @"cleo_ext_declined";
+
+static void switch_log_to(NSString *base) {
+    FILE *f = fopen([base stringByAppendingPathComponent:@"cleo_probe.log"].fileSystemRepresentation, "w");
+    if (!f) { LOG("cannot create log in %s", base.UTF8String); return; }
+    LOG("log continues in %s/cleo_probe.log", base.UTF8String);
+    FILE *old = g_log; g_log = f;
+    if (old) fclose(old);
+    LOG("log is now in the chosen folder");
+}
+static void resolve_external(void) {
+    NSData *bm = [[NSUserDefaults standardUserDefaults] dataForKey:kBookmarkKey];
+    if (!bm) return;
+    BOOL stale = NO; NSError *err = nil;
+    NSURL *u = [NSURL URLByResolvingBookmarkData:bm options:0 relativeToURL:nil bookmarkDataIsStale:&stale error:&err];
+    if (!u) { LOG("bookmark could not be resolved: %s", err.localizedDescription.UTF8String); return; }
+    BOOL ok = [u startAccessingSecurityScopedResource];
+    g_ext_base = u.path;
+    LOG("external folder: %s (access=%d stale=%d)", g_ext_base.UTF8String, ok, stale);
+    switch_log_to(g_ext_base);
+}
+
+@interface CleoPick : NSObject <UIDocumentPickerDelegate>
+@end
+@implementation CleoPick
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *u = urls.firstObject; if (!u) return;
+    BOOL ok = [u startAccessingSecurityScopedResource];
+    NSError *err = nil;
+    NSData *bm = [u bookmarkDataWithOptions:0 includingResourceValuesForKeys:nil relativeToURL:nil error:&err];
+    if (bm) [[NSUserDefaults standardUserDefaults] setObject:bm forKey:kBookmarkKey];
+    g_ext_base = u.path;
+    LOG("picked folder %s (access=%d, bookmark=%d)", g_ext_base.UTF8String, ok, bm != nil);
+    switch_log_to(g_ext_base);
+    LOG("restart the game once so the scripts in this folder are loaded");
+}
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kDeclinedKey];
+    LOG("folder picker cancelled - using Newthings iOS/CLEO from now on");
+}
+@end
+static CleoPick *g_pick;
+
+static UIViewController *top_vc(void) {
+    UIWindow *win = nil;
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+        if (![sc isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)sc).windows) if (w.isKeyWindow) { win = w; break; }
+        if (win) break;
+    }
+    UIViewController *vc = win.rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    return vc;
+}
+static void maybe_ask_folder(void) {
+    if (g_ext_base || [[NSUserDefaults standardUserDefaults] boolForKey:kDeclinedKey]) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (g_ext_base) return;
+        UIViewController *vc = top_vc();
+        if (!vc) { LOG("no view controller available for the folder picker"); return; }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        UIDocumentPickerViewController *p = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.folder"] inMode:UIDocumentPickerModeOpen];
+#pragma clang diagnostic pop
+        g_pick = [CleoPick new]; p.delegate = g_pick;
+        LOG("showing the folder picker");
+        [vc presentViewController:p animated:YES completion:nil];
+    });
+}
+#endif
+
 static void cl_lua_add_script(const char *path, const char *name);
 static void make_tp_script(StartNewScript_t St);
 static char g_cleo_dir[1024];
 static void start_scripts(void) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *dir = [docs stringByAppendingPathComponent:@"CLEO"];
+#if ENABLE_EXTERNAL_DIR
+    if (g_ext_base) dir = g_ext_base;                 // scripts live directly in the folder the user picked
+#endif
     NSFileManager *fm = [NSFileManager defaultManager];
     [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     NSArray *files = [[fm contentsOfDirectoryAtPath:dir error:nil] sortedArrayUsingSelector:@selector(compare:)];
@@ -930,7 +1011,11 @@ static void loader_init(void) {
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         g_log = fopen([docs stringByAppendingPathComponent:@"cleo_probe.log"].fileSystemRepresentation, "w");
         g_slide = _dyld_get_image_vmaddr_slide(0);
-        LOG("cleo-loader v1.5 loaded, slide=%#lx", (long)g_slide);
+#if ENABLE_EXTERNAL_DIR
+        resolve_external();
+        maybe_ask_folder();
+#endif
+        LOG("cleo-loader v1.6 loaded, slide=%#lx", (long)g_slide);
         install();
 #if ENABLE_SHADER_HOOK
         install_shader_hook();
