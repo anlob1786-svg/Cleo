@@ -1,4 +1,4 @@
-// cleo-loader v1.2 (+Lua, teleport, blips, hit_probe) for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
+// cleo-loader v1.5 (+Lua, teleport, blips, hit_probe, hit_scale; works with 1.0.10 and 1.0.13) for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
 // Runs every .csa/.cs in Documents/CLEO/ as a game script. Log: Documents/cleo_probe.log
 //
 // How standard CLEO opcodes (0x0A8C and above) are supported:
@@ -598,6 +598,68 @@ static int l_hit_probe(lua_State *L) {
     LOG("hit_probe: done");
     return 0;
 }
+
+// ---- hitbox scaling: CPedModelInfo+0x60 = hit colmodel; two sphere arrays (colmodel+0x30 / +0x68 -> data at +0x58) ----
+typedef struct { uint64_t c2; int n[2]; uint64_t addr[2]; float orig[2][16]; } HitRec;
+static HitRec g_hit[800]; static int g_nhit;
+static uint64_t g_mi[1024]; static int g_nmi, g_mi_scanned;
+static int sphere_ok(const float *f) {
+    return isfinite(f[0]) && isfinite(f[1]) && isfinite(f[2]) && isfinite(f[3]) &&
+           fabsf(f[0]) < 3.0f && fabsf(f[1]) < 3.0f && fabsf(f[2]) < 3.0f && f[3] > 0.03f && f[3] < 1.0f;
+}
+static void scan_modelinfos(void) {
+    uintptr_t V = VA(PEDMODELINFO_VPTR); uint8_t *start = (uint8_t *)VA(SCAN_START);
+    for (size_t off = 0; off + 8 <= SCAN_SIZE && g_nmi < 1024; off += 8) {
+        uint64_t v = *(uint64_t *)(start + off);
+        if (v < 0x100000000ULL || v > 0x400000000ULL || (v & 7)) continue;
+        uint64_t vp = 0; vm_size_t out = 0;
+        if (vm_read_overwrite(mach_task_self(), v, 8, (vm_address_t)&vp, &out) != KERN_SUCCESS || vp != V) continue;
+        int dup = 0; for (int i = 0; i < g_nmi; i++) if (g_mi[i] == v) { dup = 1; break; }
+        if (!dup) g_mi[g_nmi++] = v;
+    }
+    LOG("hit_scale: %d distinct ped model infos", g_nmi);
+}
+static int l_hit_scale(lua_State *L) {
+    float factor = (float)luaL_checknumber(L, 1);
+    if (!(factor > 0.2f && factor < 4.0f)) { lua_pushinteger(L, 0); return 1; }
+    if (!g_mi_scanned) { g_mi_scanned = 1; scan_modelinfos(); }
+    int touched = 0, newrec = 0;
+    for (int i = 0; i < g_nmi; i++) {
+        uint8_t hdr[0x70]; vm_size_t out = 0;
+        if (vm_read_overwrite(mach_task_self(), g_mi[i], sizeof(hdr), (vm_address_t)hdr, &out) != KERN_SUCCESS) continue;
+        if (!strncmp((const char *)hdr + 0x0c, "player", 6)) continue;                 // never touch CJ
+        uint64_t c2; memcpy(&c2, hdr + 0x60, 8);
+        if (c2 < 0x100000000ULL || c2 > 0x400000000ULL || !readable(c2)) continue;
+        HitRec *r = NULL;
+        for (int k = 0; k < g_nhit; k++) if (g_hit[k].c2 == c2) { r = &g_hit[k]; break; }
+        if (!r) {
+            if (g_nhit >= 800) continue;
+            r = &g_hit[g_nhit]; memset(r, 0, sizeof(*r)); r->c2 = c2;
+            uint8_t ch[0x70];
+            if (vm_read_overwrite(mach_task_self(), c2, sizeof(ch), (vm_address_t)ch, &out) != KERN_SUCCESS) continue;
+            uint64_t ptrs[2]; memcpy(&ptrs[0], ch + 0x30, 8); memcpy(&ptrs[1], ch + 0x68, 8);
+            for (int a = 0; a < 2; a++) {
+                if (ptrs[a] < 0x100000000ULL || ptrs[a] > 0x400000000ULL) continue;
+                uint8_t buf[20 * 16]; vm_size_t o2 = 0;
+                if (vm_read_overwrite(mach_task_self(), ptrs[a] + 0x58, sizeof(buf), (vm_address_t)buf, &o2) != KERN_SUCCESS) continue;
+                int n = 0;
+                while (n < 16) { float f[4]; memcpy(f, buf + 20 * n, 16); if (!sphere_ok(f)) break; r->orig[a][n] = f[3]; n++; }
+                if (n >= 6) { r->n[a] = n; r->addr[a] = ptrs[a] + 0x58; }
+            }
+            g_nhit++; newrec++;
+        }
+        for (int a = 0; a < 2; a++) {
+            if (!r->n[a]) continue;
+            for (int j = 0; j < r->n[a]; j++) {
+                float *rad = (float *)(r->addr[a] + 20 * j + 12);
+                float want = r->orig[a][j] * factor;
+                if (*rad != want) { *rad = want; touched++; }
+            }
+        }
+    }
+    static int logs; if (logs++ < 20 || touched) { static int lg2; if (lg2++ < 40) LOG("hit_scale x%.2f: %d model(s) known, %d new, %d sphere(s) written", factor, g_nhit, newrec, touched); }
+    lua_pushinteger(L, touched); return 1;
+}
 static void cl_lua_ensure(void) {
     if (g_L) return;
     g_L = luaL_newstate();
@@ -613,7 +675,7 @@ static void cl_lua_ensure(void) {
     lua_register(g_L, "set_ped_health", l_set_ped_health); lua_register(g_L, "peds_near", l_peds_near);
     lua_register(g_L, "mem_read", l_mem_read); lua_register(g_L, "mem_write", l_mem_write);
     lua_register(g_L, "teleport", l_teleport);
-    lua_register(g_L, "blips", l_blips); lua_register(g_L, "hit_probe", l_hit_probe);
+    lua_register(g_L, "blips", l_blips); lua_register(g_L, "hit_probe", l_hit_probe); lua_register(g_L, "hit_scale", l_hit_scale);
     lua_register(g_L, "scan_snap", l_scan_snap); lua_register(g_L, "scan_analyze", l_scan_analyze);
     lua_register(g_L, "snap", l_snap); lua_register(g_L, "report", l_report);
     lua_register(g_L, "file_read", l_file_read); lua_register(g_L, "file_write", l_file_write); lua_register(g_L, "file_append", l_file_append);
@@ -821,6 +883,11 @@ static void my_glShaderSource(unsigned int shader, int count, const char *const 
 
 static void install_shader_hook(void) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    // opt-in: the shader hook is only installed when Documents/CLEO/shader_patch.txt exists
+    if (![[NSFileManager defaultManager] fileExistsAtPath:[docs stringByAppendingPathComponent:@"CLEO/shader_patch.txt"]]) {
+        LOG("shader hook: OFF (no CLEO/shader_patch.txt) - the game's shaders are untouched");
+        return;
+    }
     NSString *dir = [docs stringByAppendingPathComponent:@"shaders"];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     strlcpy(g_shader_dir, dir.fileSystemRepresentation, sizeof(g_shader_dir));
@@ -835,6 +902,12 @@ static void install(void) {
     BOOL ok26 = (tbl[26*2] - g_slide) == EXPECT_G2600;
     LOG("VERSION CHECK: group1000=%s group900=%s group2600=%s", ok10 ? "OK" : "MISMATCH", ok9 ? "OK" : "MISMATCH", ok26 ? "OK" : "MISMATCH");
     if (!ok10 || !ok9 || !ok26) { LOG("not the expected binary -> nothing patched"); return; }
+    {   // which build is this?  1.0.10 has normal prologues at 0x10003bbe4; 1.0.13 redirects it through a pointer in .bss
+        uint32_t w = *(uint32_t *)VA(0x10003bbe4ULL);
+        const char *variant = (w == 0xa9be4ff4) ? "1.0.10 layout" : (w == 0x90004790) ? "1.0.13 layout" : "unknown variant";
+        uint64_t s1 = *(uint64_t *)VA(0x10092bfd0ULL), s2 = *(uint64_t *)VA(0x10092bfc8ULL);
+        LOG("build variant: %s (word %08x); vendor hook slots 0x10092bfd0=%#llx 0x10092bfc8=%#llx", variant, w, (unsigned long long)s1, (unsigned long long)s2);
+    }
 
     vm_size_t ps = vm_page_size;
     uintptr_t start = ((uintptr_t)tbl) & ~(ps - 1);
@@ -856,7 +929,7 @@ static void loader_init(void) {
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         g_log = fopen([docs stringByAppendingPathComponent:@"cleo_probe.log"].fileSystemRepresentation, "w");
         g_slide = _dyld_get_image_vmaddr_slide(0);
-        LOG("cleo-loader v1.2 loaded, slide=%#lx", (long)g_slide);
+        LOG("cleo-loader v1.5 loaded, slide=%#lx", (long)g_slide);
         install();
         install_shader_hook();
     }
