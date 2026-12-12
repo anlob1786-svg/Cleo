@@ -1,4 +1,4 @@
-// cleo-loader v1.6 (+Lua, teleport, blips, hit_probe, hit_scale; works with 1.0.10 and 1.0.13) for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
+// cleo-loader v1.7 (+Lua, teleport, blips, hit_probe, hit_scale; works with 1.0.10 and 1.0.13) for GTA SA iOS "Newthings" 1.0.10 (arm64) -- file name kept as probe.m
 // Runs every .csa/.cs in Documents/CLEO/ as a game script. Log: Documents/cleo_probe.log
 //
 // How standard CLEO opcodes (0x0A8C and above) are supported:
@@ -13,6 +13,7 @@
 #import <Foundation/Foundation.h>
 #import <mach-o/dyld.h>
 #import <UIKit/UIKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <mach/mach.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -181,10 +182,16 @@ static void maybe_ask_folder(void) {
         if (g_ext_base) return;
         UIViewController *vc = top_vc();
         if (!vc) { LOG("no view controller available for the folder picker"); return; }
+        UIDocumentPickerViewController *p = nil;
+        if (@available(iOS 14.0, *)) {
+            p = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeFolder]];   // proper folder picker
+            p.allowsMultipleSelection = NO;
+        } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        UIDocumentPickerViewController *p = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.folder"] inMode:UIDocumentPickerModeOpen];
+            p = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.folder"] inMode:UIDocumentPickerModeOpen];
 #pragma clang diagnostic pop
+        }
         g_pick = [CleoPick new]; p.delegate = g_pick;
         LOG("showing the folder picker");
         [vc presentViewController:p animated:YES completion:nil];
@@ -1015,7 +1022,7 @@ static void loader_init(void) {
         resolve_external();
         maybe_ask_folder();
 #endif
-        LOG("cleo-loader v1.6 loaded, slide=%#lx", (long)g_slide);
+        LOG("cleo-loader v1.7 loaded, slide=%#lx", (long)g_slide);
         install();
 #if ENABLE_SHADER_HOOK
         install_shader_hook();
